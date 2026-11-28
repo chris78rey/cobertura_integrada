@@ -203,6 +203,29 @@ No deben reemplazar al worker principal sin revisión.
 - Cuando otro sistema mueve o retira carpetas, revisar quién las tiene en caché: aquí eran el worker de coberturas y los 2 procesos del visor (este último se resuelve con su reindexación).
 - Al reintentar trámites en `X`, primero asegurarse de que la causa ya no está: si no, en pocos ciclos vuelven a `X`.
 
+## 18. El PDF del portal puede salir sin escudo ni logos (2026-11-28)
+
+**Síntoma:** un CC descargado por el bot no tenía el escudo ni el logo RPIS; consultado a mano en el sitio sí salía completo.
+
+**Causa:** el portal arma el PDF **en el navegador** con react-pdf (`/logomsp.jpg`, `/escudo.jpg`, `/logorpis.jpg`). Con el portal saturado, la descarga de las imágenes falla y react-pdf genera el PDF igual, sin ellas y sin avisar. Entre el 18 y el 28-nov quedaron así ~1.100 CC (~4 %), sobre todo el 25 y el 27-nov.
+
+**Corrección:** `generate_pdf_original.js` precarga las 3 imágenes al cargar el portal, cuenta los `/Subtype /Image` del PDF y, si hay menos de 3, recarga y reintenta; si sigue incompleto no lo guarda (Python reintenta). Log: `PDF_SIN_IMAGENES`. Reparación de lo histórico: `scripts/reparar_cc_portal.js`.
+
+**Regla:** validar el contenido de lo que entrega un sistema externo, no solo el formato. "Empieza con `%PDF-` y termina en `%%EOF`" no significa que el documento esté completo.
+
+## 19. El portal mezcla la persona anterior con la cédula nueva (2026-11-28)
+
+**Síntoma:** al regenerar CC de un mismo trámite, el PDF de una de las cédulas salió con el nombre y la cobertura de la consulta anterior (otra persona). Reproducido 3 de 3 veces.
+
+**Causa:** el portal guarda los resultados en una caché react-query con clave `cédula + fecha`. "Nueva consulta" deja la clave en `["", fecha]` con los datos de la persona anterior, y el componente del PDF reemplaza solo `numeroCedula` por lo que hay en el campo de texto. Si la consulta siguiente usa **la misma fecha** (p. ej. CC_01/CC_02/CC_03 de un trámite, o trámites consecutivos con igual fecha), el PDF aparece **antes** de que llegue la respuesta nueva: datos viejos con la cédula nueva. La primera consulta en una página recién cargada siempre sale bien.
+
+**Corrección:** el worker recarga el portal antes de **cada** consulta (ya no usa "Nueva consulta"). Verificado: 3 consultas seguidas con la misma fecha salen con su propia persona.
+
+**Regla:**
+- Nunca reutilizar el estado de una SPA ajena entre consultas de personas distintas: cada consulta en página limpia.
+- Validar que el documento descargado corresponde a lo pedido con un dato que el sistema **no** copia del formulario (aquí, el nombre; la cédula impresa sale del input y no sirve como prueba).
+- Para auditar: un mismo nombre no puede aparecer con dos cédulas distintas.
+
 ---
 
-Última actualización: 2026-11-15
+Última actualización: 2026-11-28
