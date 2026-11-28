@@ -26,7 +26,6 @@ const { loadEnvFile } = require("./runtime_config");
 loadEnvFile();
 
 const URL_PORTAL = "https://coberturasalud.msp.gob.ec/";
-const REFRESCAR_CADA = 150; // recarga la página cada N consultas para no acumular memoria
 // El PDF del portal (react-pdf en el navegador) lleva 3 imágenes: logo MSP, escudo y logo RPIS.
 // Si el portal está saturado, react-pdf no logra descargarlas y genera el PDF SIN ellas y sin avisar.
 const IMAGENES_PORTAL = ["/logomsp.jpg", "/escudo.jpg", "/logorpis.jpg"];
@@ -114,7 +113,7 @@ class PortalError extends Error {
   }
 }
 
-// Navegador reutilizable: una pestaña que se limpia con "Nueva consulta" entre consultas.
+// Navegador reutilizable: una pestaña que se RECARGA antes de cada consulta (ver _consultar).
 class Descargador {
   constructor({ visible = false, timeoutMs = 90000, resultMs = 30000 } = {}) {
     this.visible = visible;
@@ -122,7 +121,7 @@ class Descargador {
     this.timeoutMs = timeoutMs;
     this.browser = null;
     this.page = null;
-    this.consultas = 0;
+    this.paginaUsada = false;
   }
 
   async _lanzar() {
@@ -139,7 +138,7 @@ class Descargador {
   async _cargarPortal() {
     await this.page.goto(URL_PORTAL, { waitUntil: "domcontentloaded" });
     await this.page.locator("#cedula").waitFor({ state: "visible" });
-    this.consultas = 0;
+    this.paginaUsada = false;
     await this._precargarImagenes();
   }
 
@@ -196,21 +195,6 @@ class Descargador {
     }
   }
 
-  // Diagnóstico (stderr -> logs/pdf_original_server.log) de por qué "Nueva consulta" no limpió la pantalla.
-  async _registrarLimpiezaFallida() {
-    try {
-      const estado = await this.page.evaluate(() => ({
-        botones: [...document.querySelectorAll("button")].map((x) => x.innerText.trim().slice(0, 30)),
-        nuevaConsulta: [...document.querySelectorAll("button")].filter((x) => /nueva consulta/i.test(x.innerText)).length,
-        dialogos: document.querySelectorAll("[role=dialog]").length,
-        embeds: document.querySelectorAll('embed[src^="blob:"]').length,
-      }));
-      process.stderr.write(`[${new Date().toISOString()}] LIMPIEZA_FALLIDA ${JSON.stringify(estado)}\n`);
-    } catch (_) {
-      /* el diagnóstico nunca debe romper la consulta */
-    }
-  }
-
   async _consultar(cedula, fechaPortal) {
     const page = this.page;
     const inputCedula = page.locator("#cedula");
@@ -221,25 +205,11 @@ class Descargador {
     };
     this._marcas = marcas;
 
-    // Dejar el formulario limpio: cerrar diálogo previo y pulsar "Nueva consulta" si hay resultado en pantalla.
-    await this._cerrarDialogo();
-    const btnNueva = page.getByRole("button", { name: /^\s*nueva consulta\s*$/i });
-    if ((await btnNueva.count()) > 0) {
-      await btnNueva.first().click();
-      // Si tras "Nueva consulta" el resultado anterior sigue en pantalla, no esperar 15 s: recargar el portal.
-      const limpio = await page
-        .waitForFunction(
-          () => !document.querySelector('embed[src^="blob:"]') && !document.querySelector("[role=dialog]"),
-          null,
-          { timeout: 3000 },
-        )
-        .then(() => true)
-        .catch(() => false);
-      if (!limpio) {
-        await this._registrarLimpiezaFallida();
-        await this._cargarPortal();
-      }
-    }
+    // Cada consulta en una página recién cargada. NO usar "Nueva consulta": el portal guarda en su caché
+    // (react-query, clave cédula+fecha) el resultado anterior y, si la fecha se repite, genera el PDF con
+    // los datos de la persona ANTERIOR y la cédula nueva (reproducido el 2026-11-28; ver LECCIONES_APRENDIDAS.md).
+    if (this.paginaUsada) await this._cargarPortal();
+    this.paginaUsada = true;
     await inputCedula.waitFor({ state: "visible", timeout: 15000 });
     marca("formulario_limpio");
 
@@ -320,9 +290,7 @@ class Descargador {
     const inicio = Date.now();
     try {
       if (!this.browser || !this.page || this.page.isClosed()) await this.iniciar();
-      if (this.consultas >= REFRESCAR_CADA) await this._cargarPortal();
       for (let intento = 1; ; intento += 1) {
-        this.consultas += 1;
         const pdf = await this._consultar(cedula, fechaPortal);
         const imagenes = contarImagenes(pdf);
         if (imagenes >= IMAGENES_PORTAL.length) {
@@ -339,7 +307,7 @@ class Descargador {
             1,
           );
         }
-        await this._cargarPortal(); // página limpia + imágenes precargadas antes de reintentar
+        // El siguiente intento recarga el portal (página limpia + imágenes precargadas).
       }
     } catch (error) {
       this._avisarSiLenta(inicio, `error:${String(error.message).split("\n")[0].slice(0, 80)}`);
