@@ -15,7 +15,11 @@
 //   node scripts/reparar_cc_portal.js [--lista archivo.txt]          # simulación: solo lista
 //   node scripts/reparar_cc_portal.js --aplicar [--lista archivo.txt] [--limite 20] [--desde 2026-11-18]
 //        [--raiz /data_nuevo/repo_grande/data/datos] [--pausa 1500]
-// Los "sin_imagenes" se detectan solos (idempotente); los de --lista se reemplazan siempre.
+//        [--creado-antes 2026-11-28T20:17:21Z] [--minutos 570]
+// Los "sin_imagenes" se detectan solos (idempotente). Con --creado-antes se omiten los PDF cuya fecha de
+// creación ya es posterior (regenerados por el worker corregido): así la misma lista se puede correr
+// varias noches seguidas. --minutos deja de tomar PDFs nuevos pasado ese tiempo; SIGTERM/SIGINT también
+// terminan ordenadamente después del PDF en curso.
 
 const fs = require("fs");
 const path = require("path");
@@ -63,6 +67,17 @@ function* recorrer(dir) {
     const p = path.join(dir, e.name);
     if (e.isDirectory()) yield* recorrer(p);
     else if (e.isFile() && CC_REGEX.test(e.name)) yield p;
+  }
+}
+
+// Fecha de creación del PDF (ms) según pdfinfo; NaN si no se puede leer.
+function fechaCreacion(pdfPath) {
+  try {
+    const info = execFileSync("pdfinfo", ["-isodates", pdfPath], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+    const m = info.match(/^CreationDate:\s*(\S+)/m);
+    return m ? Date.parse(m[1]) : NaN;
+  } catch (_) {
+    return NaN;
   }
 }
 
@@ -133,6 +148,11 @@ async function main() {
   const aplicar = args.aplicar === "1";
   const limite = Number(args.limite || 0);
   const pausa = Number(args.pausa || 1500);
+  const creadoAntesMs = args["creado-antes"] ? Date.parse(args["creado-antes"]) : NaN;
+  if (args["creado-antes"] && Number.isNaN(creadoAntesMs)) throw new Error("--creado-antes inválido");
+  const finMs = Number(args.minutos || 0) > 0 ? Date.now() + Number(args.minutos) * 60000 : Infinity;
+  let detener = false;
+  for (const sig of ["SIGTERM", "SIGINT"]) process.on(sig, () => { detener = true; });
   const runId = new Date().toISOString().replace(/[-:]/g, "").replace(/\..*/, "").replace("T", "_");
 
   const incompletos = buscarCandidatos(raiz, desdeMs, args.lista);
@@ -148,13 +168,22 @@ async function main() {
   };
 
   const d = aplicar ? new Descargador({ timeoutMs: 90000 }) : null;
-  const cache = new Map(); // (cédula|fecha) -> PDF nuevo, para CC_01/CC_02 repetidos
-  const resumen = { encontrados: incompletos.length, reemplazados: 0, simulados: 0, fallidos: 0 };
+  const cache = new Map(); // (cédula|fecha) -> ruta ya regenerada, para CC repetidos (sin guardar PDFs en memoria)
+  const resumen = { encontrados: incompletos.length, reemplazados: 0, datos_cambiaron: 0, simulados: 0, fallidos: 0, ya_regenerados: 0 };
   let procesados = 0;
   try {
     for (const item of incompletos) {
       if (limite && procesados >= limite) break;
+      if (detener || Date.now() >= finMs) {
+        console.error(`[${ahora()}] fin de la ventana de trabajo; se continúa en la próxima corrida`);
+        break;
+      }
+      if (!Number.isNaN(creadoAntesMs) && !(fechaCreacion(item.path) < creadoAntesMs)) {
+        resumen.ya_regenerados += 1;
+        continue;
+      }
       procesados += 1;
+      if (procesados % 100 === 0) console.error(`[${ahora()}] avance ${JSON.stringify(resumen)}`);
       const tramite = path.basename(path.dirname(item.path));
       const base = { archivo: item.path, tramite, motivo: item.motivo, imagenes_antes: item.imagenes };
       let datos;
@@ -176,7 +205,7 @@ async function main() {
       const tmpCheck = path.join(path.dirname(item.path), `.${path.basename(item.path)}.nuevo.part`);
       try {
         const clave = `${datos.cedula}|${datos.fecha}`;
-        let nuevo = cache.get(clave);
+        let nuevo = cache.has(clave) ? fs.readFileSync(cache.get(clave)) : null;
         if (!nuevo) {
           nuevo = await descargarConEspera(d, datos.cedula, datos.fecha);
           await esperar(pausa);
@@ -193,7 +222,6 @@ async function main() {
         if (!datosNuevo || datosNuevo.cedula !== datos.cedula || datosNuevo.fecha !== datos.fecha) {
           throw new Error(`PDF nuevo no coincide en cédula/fecha: ${JSON.stringify(datosNuevo)}`);
         }
-        cache.set(clave, nuevo);
 
         const viejo = fs.readFileSync(item.path);
         const backupDir = path.join(PROJECT_ROOT, "logs", "backup_cc_reemplazados", tramite, `${runId}_reparacion`);
@@ -202,7 +230,9 @@ async function main() {
         fs.copyFileSync(item.path, backupPath, fs.constants.COPYFILE_EXCL);
         if (sha256(fs.readFileSync(backupPath)) !== sha256(viejo)) throw new Error("respaldo no coincide");
         fs.renameSync(tmpCheck, item.path); // atómico: nunca queda un CC a medias
+        cache.set(clave, item.path);
         resumen.reemplazados += 1;
+        if (datosNuevo.nombre !== datos.nombre) resumen.datos_cambiaron += 1;
         registrar({
           ...base,
           ...datos,
