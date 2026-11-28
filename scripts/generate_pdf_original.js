@@ -27,6 +27,10 @@ loadEnvFile();
 
 const URL_PORTAL = "https://coberturasalud.msp.gob.ec/";
 const REFRESCAR_CADA = 150; // recarga la página cada N consultas para no acumular memoria
+// El PDF del portal (react-pdf en el navegador) lleva 3 imágenes: logo MSP, escudo y logo RPIS.
+// Si el portal está saturado, react-pdf no logra descargarlas y genera el PDF SIN ellas y sin avisar.
+const IMAGENES_PORTAL = ["/logomsp.jpg", "/escudo.jpg", "/logorpis.jpg"];
+const INTENTOS_IMAGENES = 2;
 
 function loadPlaywright() {
   const candidates = [null];
@@ -97,6 +101,11 @@ function pdfCompleto(buf) {
   return buf.subarray(Math.max(0, buf.length - 1024)).toString("latin1").includes("%%EOF");
 }
 
+// react-pdf escribe los diccionarios de objetos sin comprimir: cada imagen es un "/Subtype /Image".
+function contarImagenes(buf) {
+  return (buf.toString("latin1").match(/\/Subtype\s*\/Image\b/g) || []).length;
+}
+
 class PortalError extends Error {
   constructor(message, code, extra = {}) {
     super(message);
@@ -131,6 +140,17 @@ class Descargador {
     await this.page.goto(URL_PORTAL, { waitUntil: "domcontentloaded" });
     await this.page.locator("#cedula").waitFor({ state: "visible" });
     this.consultas = 0;
+    await this._precargarImagenes();
+  }
+
+  // Deja las imágenes del PDF en la caché del navegador para que react-pdf no dependa de la red al generarlo.
+  async _precargarImagenes() {
+    await this.page
+      .evaluate(
+        (urls) => Promise.all(urls.map((u) => fetch(u).then((r) => r.blob()).catch(() => null))),
+        IMAGENES_PORTAL,
+      )
+      .catch(() => {});
   }
 
   async iniciar() {
@@ -301,10 +321,26 @@ class Descargador {
     try {
       if (!this.browser || !this.page || this.page.isClosed()) await this.iniciar();
       if (this.consultas >= REFRESCAR_CADA) await this._cargarPortal();
-      this.consultas += 1;
-      const pdf = await this._consultar(cedula, fechaPortal);
-      this._avisarSiLenta(inicio, "ok");
-      return pdf;
+      for (let intento = 1; ; intento += 1) {
+        this.consultas += 1;
+        const pdf = await this._consultar(cedula, fechaPortal);
+        const imagenes = contarImagenes(pdf);
+        if (imagenes >= IMAGENES_PORTAL.length) {
+          this._avisarSiLenta(inicio, intento > 1 ? `ok_reintento_${intento}` : "ok");
+          return pdf;
+        }
+        process.stderr.write(
+          `[${new Date().toISOString()}] PDF_SIN_IMAGENES cedula=${cedula} imagenes=${imagenes}/${IMAGENES_PORTAL.length} intento=${intento}\n`,
+        );
+        if (intento >= INTENTOS_IMAGENES) {
+          // No se guarda: Python reintenta más tarde en lugar de archivar un PDF sin escudo/logos.
+          throw new PortalError(
+            `El PDF del portal salió sin escudo/logos (${imagenes}/${IMAGENES_PORTAL.length} imágenes)`,
+            1,
+          );
+        }
+        await this._cargarPortal(); // página limpia + imágenes precargadas antes de reintentar
+      }
     } catch (error) {
       this._avisarSiLenta(inicio, `error:${String(error.message).split("\n")[0].slice(0, 80)}`);
       if (!(error instanceof PortalError)) await this._recuperar();
@@ -403,4 +439,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { Descargador, toPortalDate, cedulaValida, pdfCompleto };
+module.exports = { Descargador, toPortalDate, cedulaValida, pdfCompleto, contarImagenes };
