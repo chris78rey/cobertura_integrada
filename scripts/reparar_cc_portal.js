@@ -256,7 +256,12 @@ async function main() {
   console.error(`[${ahora()}] resumen ${JSON.stringify(resumen)} log=${logPath}`);
 }
 
-main().catch((error) => {
-  console.error(error.stack || error.message);
-  process.exit(1);
-});
+// process.exit explícito: un Chromium huérfano (Descargador._recuperar fallido) mantenía vivo a node y al
+// flock, y la corrida de la noche siguiente se saltaba (visto el 2026-11-29).
+main().then(
+  () => process.exit(0),
+  (error) => {
+    console.error(error.stack || error.message);
+    process.exit(1);
+  },
+);
