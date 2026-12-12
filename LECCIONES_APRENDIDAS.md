@@ -226,6 +226,23 @@ No deben reemplazar al worker principal sin revisión.
 - Validar que el documento descargado corresponde a lo pedido con un dato que el sistema **no** copia del formulario (aquí, el nombre; la cédula impresa sale del input y no sirve como prueba).
 - Para auditar: un mismo nombre no puede aparecer con dos cédulas distintas.
 
+## 20. Recargar el portal no bastó: se valida el nombre antes de guardar (2026-12-12)
+
+**Síntoma:** después de la corrección del punto 19 hubo 16 coberturas más con el nombre de otra persona (29-nov a 10-dic), casi todas la segunda o tercera persona de un trámite. Causa no encontrada.
+
+**Corrección:** ningún PDF llega a su ruta definitiva sin comparar el nombre impreso con el de Oracle (`src/validacion_nombre.py`, mismo algoritmo que `/data_nuevo/auditor_coberturas`, PLAN.md sección 8):
+- El generador escribe en `SINVALIDAR_<nombre>.pdf`; solo si el puntaje es >= 0,80 se mueve a `CC*.pdf`.
+- Si no coincide: se reinicia el navegador y se reintenta (`COBERTURA_NOMBRE_REINTENTOS`, 3). Agotados los reintentos no queda PDF y el fallo sigue el flujo normal (categoría `NOMBRE_NO_COINCIDE`).
+- Sin nombre de referencia o PDF sin nombre: se acepta y se registra (`PDF_NOMBRE_SIN_VALIDAR`).
+- `scripts/reparar_cc_portal.js` aplica la misma regla con `scripts/validar_nombre_pdf.py`.
+
+**Eventos (sin nombres ni cédulas):** `PDF_NOMBRE_NO_COINCIDE`, `PDF_NOMBRE_COINCIDE_TRAS_REINTENTO`, `PDF_NOMBRE_ZONA_REVISAR` (puntaje entre 0,80 y 0,92), `PDF_NOMBRE_SIN_VALIDAR`, `PDF_NOMBRE_REFERENCIA_ERROR`.
+
+**Regla:**
+- Un control que solo mira lo que el sistema copia del formulario (cédula, fecha) no prueba nada; hay que comparar contra una fuente independiente.
+- `mismo_nombre_que_intento_anterior=true` en un rechazo significa que el portal devuelve siempre ese nombre: no es mezcla de consultas, es que el portal y Oracle tienen nombres distintos para esa cédula. Eso se corrige en los datos, no reintentando.
+- Si cambia el algoritmo en el auditor, hay que cambiarlo también en `src/validacion_nombre.py` (las pruebas de `tests/` cubren los ejemplos del plan).
+
 ---
 
-Última actualización: 2026-11-28
+Última actualización: 2026-12-12

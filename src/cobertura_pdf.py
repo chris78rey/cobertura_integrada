@@ -24,6 +24,7 @@ import psutil
 from src.oracle_jdbc import actualizar_cobertura_por_tramite_valor, oracle_connect
 from src.observability import CYCLIC_SUMMARY_LOG, append_cyclic_jsonl
 from src.project_paths import PROJECT_ROOT
+from src import validacion_nombre
 
 
 def _validate_id_generacion(value: str) -> str:
@@ -618,6 +619,9 @@ def _limitar_texto(value, max_chars=1200):
     return text[:max_chars] + "\n... TEXTO RECORTADO ..."
 
 
+CATEGORIA_NOMBRE_NO_COINCIDE = "NOMBRE_NO_COINCIDE"
+
+
 def _diagnosticar_fallo_pdf(
     result_node: dict,
     pdf_path: Path,
@@ -629,6 +633,24 @@ def _diagnosticar_fallo_pdf(
     error = _limitar_texto(result_node.get("error", ""))
 
     texto = f"{error}\n{stderr}\n{stdout}".lower()
+
+    if result_node.get("categoria") == CATEGORIA_NOMBRE_NO_COINCIDE:
+        return {
+            "categoria": CATEGORIA_NOMBRE_NO_COINCIDE,
+            "causa": "El nombre impreso en el PDF no corresponde a la persona consultada (el portal mezcló datos de otra consulta).",
+            "sugerencia": (
+                "El PDF no se guardó. El trámite queda para reintento; si se repite, revisar "
+                "los eventos PDF_NOMBRE_NO_COINCIDE y el nombre de referencia en Oracle."
+            ),
+            "cedula": cedula,
+            "fecha": fecha,
+            "pdf_esperado": str(pdf_path),
+            "stdout": "",
+            "stderr": "",
+            "error_tecnico": error,
+            "attempts": str(result_node.get("attempts", "")),
+            "returncode": str(result_node.get("returncode", "")),
+        }
 
     if "timeout" in texto:
         causa = "La consulta tard\u00f3 demasiado y se agot\u00f3 el tiempo de espera."
@@ -1259,6 +1281,11 @@ class _PdfOriginalWorker:
                 if resp.get("id") == req_id:
                     return resp
 
+    def reiniciar(self) -> None:
+        """Mata el servidor Node (y su Chromium); la siguiente consulta arranca uno nuevo, sin estado previo."""
+        with self._lock:
+            self._detener()
+
     def cerrar(self) -> None:
         with self._lock:
             if self._proc is not None and self._proc.stdin:
@@ -1421,6 +1448,169 @@ def _run_node_pdf_generator(
     }
 
 
+PREFIJO_PDF_SIN_VALIDAR = "SINVALIDAR_"
+
+# Nombre (huella) y cédula del último PDF aceptado en este proceso. Si el PDF siguiente trae el mismo
+# nombre con otra cédula, es el síntoma exacto del defecto del portal y se rechaza.
+_ULTIMO_PDF_ACEPTADO: dict[str, str] = {"huella": "", "cedula": ""}
+
+
+def _otras_referencias(
+    referencias: dict[str, validacion_nombre.Referencia] | None, cedula: str, cedulas_del_tramite: list[str]
+) -> list[validacion_nombre.Referencia]:
+    """Nombres de referencia de las demás personas del mismo trámite (sin la consultada)."""
+    propia = str(cedula or "").strip()
+    vistas: dict[str, None] = {}
+    for c in cedulas_del_tramite:
+        c = str(c or "").strip()
+        if c and c != propia:
+            vistas.setdefault(c, None)
+    return [referencias[c] for c in vistas if referencias and c in referencias]
+
+
+def _referencias_nombre(
+    username: str,
+    password: str,
+    cedulas: list[str],
+    dig_tramite: str = "",
+    registrar: Callable[[str, dict[str, Any]], None] | None = None,
+) -> dict[str, validacion_nombre.Referencia]:
+    """Nombres de referencia de Oracle para validar los PDFs. Si Oracle falla devuelve {} y lo registra:
+    esas personas quedan "sin referencia" (se aceptan y se registran), igual que si no estuvieran en Oracle."""
+    try:
+        return validacion_nombre.obtener_referencias(username, password, cedulas, dig_tramite=dig_tramite)
+    except Exception as exc:
+        if registrar:
+            registrar("PDF_NOMBRE_REFERENCIA_ERROR", {"error_type": exc.__class__.__name__, "personas": len(cedulas)})
+        return {}
+
+
+def _generar_pdf_validando_nombre(
+    *,
+    node_project_dir: Path,
+    cedula: str,
+    fecha_pdf: str,
+    output_dir: Path,
+    output_name: str,
+    single_timeout_seconds: int,
+    max_retries: int,
+    delay_seconds: float,
+    expected_pdf_path: Path,
+    referencia: validacion_nombre.Referencia | None,
+    cfg_nombre: validacion_nombre.ConfigNombres,
+    registrar: Callable[[str, dict[str, Any]], None] | None = None,
+    otras_referencias: list[validacion_nombre.Referencia] | None = None,
+) -> dict[str, Any]:
+    """Genera el PDF y solo lo deja en su ruta definitiva si el nombre impreso corresponde a la persona.
+
+    El generador escribe en un archivo provisional (SINVALIDAR_<nombre>.pdf, que ningún otro paso reconoce
+    como CC). Se lee el nombre impreso y se compara con el de referencia (src/validacion_nombre.py):
+      - puntaje >= umbral: se mueve a la ruta definitiva.
+      - puntaje <  umbral: se borra, se reinicia el navegador del portal y se reintenta; agotados los
+        reintentos devuelve ok=False con categoria=NOMBRE_NO_COINCIDE y no queda ningún PDF.
+      - se parece más a otra persona del trámite (`otras_referencias`), o trae el mismo nombre que el
+        PDF anterior aceptado con otra cédula: se rechaza igual, aunque supere el umbral.
+      - sin referencia o PDF sin nombre: se acepta y se registra.
+    Los eventos no llevan nombres ni cédulas: solo intento, puntaje y conteos.
+    """
+    argumentos = dict(
+        node_project_dir=node_project_dir,
+        cedula=cedula,
+        fecha_pdf=fecha_pdf,
+        output_dir=output_dir,
+        single_timeout_seconds=single_timeout_seconds,
+        max_retries=max_retries,
+        delay_seconds=delay_seconds,
+    )
+    if not cfg_nombre.activa:
+        return _run_node_pdf_generator(output_name=output_name, expected_pdf_path=expected_pdf_path, **argumentos)
+
+    def _registrar(evento: str, datos: dict[str, Any]) -> None:
+        if registrar:
+            try:
+                registrar(evento, datos)
+            except Exception:
+                pass  # el registro nunca debe romper la generación
+
+    nombre_provisional = f"{PREFIJO_PDF_SIN_VALIDAR}{output_name}"
+    pdf_provisional = output_dir / f"{nombre_provisional}.pdf"
+    json_provisional = pdf_provisional.with_suffix(".json")
+
+    def _borrar_provisionales() -> None:
+        for ruta in (pdf_provisional, json_provisional):
+            try:
+                ruta.unlink()
+            except FileNotFoundError:
+                pass
+            except Exception:
+                pass
+
+    intentos_totales = 1 + max(0, int(cfg_nombre.reintentos))
+    ultimo: dict[str, Any] = {}
+    ultima_comparacion: validacion_nombre.Comparacion | None = None
+    huella_anterior = ""
+    for intento in range(1, intentos_totales + 1):
+        _borrar_provisionales()
+        ultimo = _run_node_pdf_generator(
+            output_name=nombre_provisional, expected_pdf_path=pdf_provisional, **argumentos
+        )
+        if not (ultimo.get("ok") and pdf_provisional.exists() and pdf_provisional.stat().st_size > 0):
+            _borrar_provisionales()
+            return ultimo  # fallo de generación: sigue el flujo de errores de siempre
+
+        cedula_actual = str(cedula or "").strip()
+        huella_previa = (
+            _ULTIMO_PDF_ACEPTADO["huella"] if _ULTIMO_PDF_ACEPTADO["cedula"] != cedula_actual else ""
+        )
+        comparacion, huella = validacion_nombre.validar_pdf(
+            pdf_provisional, referencia, cfg_nombre, otras=otras_referencias, huella_anterior=huella_previa
+        )
+        ultima_comparacion = comparacion
+        datos_log = {"intento": intento, "intentos_maximos": intentos_totales, **comparacion.para_log()}
+        if intento > 1:
+            # True = el portal devolvió el mismo nombre tras reiniciar el navegador: no parece una mezcla
+            # con la consulta anterior, sino que el portal y Oracle tienen nombres distintos para esa cédula.
+            datos_log["mismo_nombre_que_intento_anterior"] = bool(huella) and huella == huella_anterior
+        huella_anterior = huella
+
+        if validacion_nombre.decidir(comparacion, cfg_nombre) == validacion_nombre.ACEPTAR:
+            if comparacion.puntaje is None:
+                _registrar("PDF_NOMBRE_SIN_VALIDAR", datos_log)
+            elif comparacion.resultado == validacion_nombre.REVISAR:
+                _registrar("PDF_NOMBRE_ZONA_REVISAR", datos_log)
+            elif intento > 1:
+                _registrar("PDF_NOMBRE_COINCIDE_TRAS_REINTENTO", datos_log)
+            os.replace(pdf_provisional, expected_pdf_path)
+            if json_provisional.exists():
+                os.replace(json_provisional, expected_pdf_path.with_suffix(".json"))
+            ultimo["validacion_nombre"] = datos_log
+            if huella:
+                _ULTIMO_PDF_ACEPTADO["huella"], _ULTIMO_PDF_ACEPTADO["cedula"] = huella, cedula_actual
+            return ultimo
+
+        _borrar_provisionales()
+        _registrar("PDF_NOMBRE_NO_COINCIDE", {**datos_log, "umbral": cfg_nombre.umbral_aceptar})
+        if intento < intentos_totales and _modo_pdf_persistente_activo():
+            # Página, caché y navegador nuevos: la causa de los casos posteriores a la recarga por consulta no se conoce.
+            _PDF_ORIGINAL_WORKER.reiniciar()
+
+    puntaje = ultima_comparacion.puntaje if ultima_comparacion else None
+    return {
+        "ok": False,
+        "categoria": CATEGORIA_NOMBRE_NO_COINCIDE,
+        "error": (
+            "El nombre impreso en el PDF no corresponde a la persona consultada "
+            f"(puntaje {puntaje if puntaje is None else round(puntaje, 4)}, umbral {cfg_nombre.umbral_aceptar}, "
+            f"{intentos_totales} intentos). No se guardó el PDF."
+        ),
+        "stdout": "",
+        "stderr": "",
+        "returncode": ultimo.get("returncode", -1),
+        "attempts": intentos_totales,
+        "cmd": ultimo.get("cmd", ""),
+    }
+
+
 def generar_hojas_cobertura_por_id(
     username: str,
     password: str,
@@ -1454,6 +1644,9 @@ def generar_hojas_cobertura_por_id(
         total_por_planilla[planilla_key] = total_por_planilla.get(planilla_key, 0) + 1
 
     secuencia_por_planilla: dict[str, int] = {}
+    cfg_nombre = validacion_nombre.cargar_config()
+    referencias_nombre: dict[str, validacion_nombre.Referencia] | None = None
+    logger_nombre = None
 
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     manifest_path = output_root / f"manifest_coberturas_{_safe_name(id_generacion)}_{timestamp}.csv"
@@ -1536,7 +1729,22 @@ def generar_hojas_cobertura_por_id(
 
             timeout_node, retries_node, delay_node = _parametros_node_rendimiento()
 
-            result = _run_node_pdf_generator(
+            def _registrar_nombre(evento: str, datos: dict[str, Any]) -> None:
+                nonlocal logger_nombre
+                if logger_nombre is None:
+                    from src.observability import RunLogger, build_run_id
+
+                    logger_nombre = RunLogger(build_run_id("cobertura_id"))
+                logger_nombre.event(
+                    evento, index=index, id_generacion=id_generacion, planilla=planilla, output_name=output_name, **datos
+                )
+
+            if cfg_nombre.activa and referencias_nombre is None:
+                # Este flujo no conoce el trámite: la referencia sale solo de SIS.PACIENTES por cédula.
+                referencias_nombre = _referencias_nombre(
+                    username, password, [r["cedula"] for r in registros], registrar=_registrar_nombre
+                )
+            result = _generar_pdf_validando_nombre(
                 node_project_dir=node_project_dir,
                 cedula=cedula,
                 fecha_pdf=fecha_pdf,
@@ -1546,6 +1754,12 @@ def generar_hojas_cobertura_por_id(
                 max_retries=retries_node if fast_mode else max_retries,
                 delay_seconds=delay_node if fast_mode else delay_seconds,
                 expected_pdf_path=pdf_path,
+                referencia=(referencias_nombre or {}).get(str(cedula).strip()),
+                cfg_nombre=cfg_nombre,
+                registrar=_registrar_nombre,
+                otras_referencias=_otras_referencias(
+                    referencias_nombre, cedula, [r["cedula"] for r in registros if r["planilla"] == planilla]
+                ),
             )
 
             if result["ok"] and pdf_path.exists():
@@ -2420,6 +2634,9 @@ def generar_coberturas_automaticas_desde_mes(
                 firma_cc_actual = _firma_cc(payload_cc_actual)
                 respaldos_cc_locales: list[tuple[Path, Path]] = []
                 carpeta_tramite_resguardada = False
+                cfg_nombre = validacion_nombre.cargar_config()
+                # Se consultan una sola vez por trámite, y solo si hay algún PDF que generar.
+                referencias_nombre: dict[str, validacion_nombre.Referencia] | None = None
 
                 if not _cc_locales_corresponden_a_oracle(
                     planilla_dir=planilla_dir,
@@ -2568,7 +2785,28 @@ def generar_coberturas_automaticas_desde_mes(
                     inicio_pdf = time.monotonic()
 
                     timeout_node, retries_node, delay_node = _parametros_node_rendimiento()
-                    result_node = _run_node_pdf_generator(
+
+                    def _registrar_nombre(evento: str, datos: dict[str, Any]) -> None:
+                        logger.event(
+                            evento,
+                            index=index,
+                            dig_tramite=tramite,
+                            dig_id_tramite=dig_id_tramite,
+                            tipo_persona=tipo_persona,
+                            secuencia_pdf=secuencia_pdf,
+                            output_name=output_name,
+                            **datos,
+                        )
+
+                    if cfg_nombre.activa and referencias_nombre is None:
+                        referencias_nombre = _referencias_nombre(
+                            username,
+                            password,
+                            [item["cedula"] for item in cedulas_a_generar],
+                            dig_tramite=tramite,
+                            registrar=_registrar_nombre,
+                        )
+                    result_node = _generar_pdf_validando_nombre(
                         node_project_dir=node_project_dir,
                         cedula=c,
                         fecha_pdf=fecha_pdf,
@@ -2578,6 +2816,12 @@ def generar_coberturas_automaticas_desde_mes(
                         max_retries=retries_node,
                         delay_seconds=delay_node,
                         expected_pdf_path=pdf_path,
+                        referencia=(referencias_nombre or {}).get(c),
+                        cfg_nombre=cfg_nombre,
+                        registrar=_registrar_nombre,
+                        otras_referencias=_otras_referencias(
+                            referencias_nombre, c, [item["cedula"] for item in cedulas_a_generar]
+                        ),
                     )
 
                     ultimo_segundos_pdf = time.monotonic() - inicio_pdf

@@ -8,6 +8,10 @@
 //   1. lee del propio PDF la cédula y la "Fecha de Cobertura" con que se consultó (pdftotext);
 //   2. vuelve a descargar el PDF del portal con la MISMA cédula y fecha (página recién cargada);
 //   3. verifica que el nuevo sea un PDF completo, con 3 imágenes y la misma cédula/fecha;
+//   3b. verifica que el NOMBRE impreso corresponde a la persona (scripts/validar_nombre_pdf.py, que
+//       consulta el nombre de referencia en Oracle con SELECT). La cédula impresa no prueba nada: sale del
+//       formulario. Si el nombre no coincide: navegador nuevo y reintento (COBERTURA_NOMBRE_REINTENTOS,
+//       3 por defecto); si sigue igual, NO se reemplaza y queda como FALLIDO (se puede volver a correr);
 //   4. respalda el viejo en logs/backup_cc_reemplazados/<trámite>/<run_id>_reparacion/ y lo reemplaza
 //      (escritura atómica). No toca Oracle ni otros archivos de la carpeta.
 //
@@ -24,7 +28,7 @@
 const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
-const { execFileSync } = require("child_process");
+const { execFileSync, spawnSync } = require("child_process");
 const { Descargador, pdfCompleto, contarImagenes } = require("./generate_pdf_original");
 
 const PROJECT_ROOT = path.resolve(__dirname, "..");
@@ -78,6 +82,37 @@ function fechaCreacion(pdfPath) {
     return m ? Date.parse(m[1]) : NaN;
   } catch (_) {
     return NaN;
+  }
+}
+
+function pythonBin() {
+  const propio = String(process.env.COBERTURA_PYTHON_BIN || "").trim();
+  if (propio) return propio;
+  for (const rel of [".venv/bin/python", "venv/bin/python"]) {
+    const p = path.join(PROJECT_ROOT, rel);
+    if (fs.existsSync(p)) return p;
+  }
+  return "python3";
+}
+
+// Valida el nombre impreso contra el de referencia de Oracle (misma regla que el worker).
+// Devuelve el JSON del validador: {decision: "ACEPTAR"|"RECHAZAR"|null, nombre_puntaje, nombre_resultado,
+// nombre_fuente, reintentos, umbral, huella_nombre, error_type}. No contiene nombres ni cédulas.
+// huellaAnterior: huella del último PDF aceptado, solo si fue de OTRA cédula (mismo nombre = rechazo).
+function validarNombre(pdfPath, cedula, tramite, huellaAnterior = "") {
+  const r = spawnSync(
+    pythonBin(),
+    [
+      path.join(__dirname, "validar_nombre_pdf.py"), "--pdf", pdfPath, "--cedula", cedula, "--tramite", tramite,
+      ...(huellaAnterior ? ["--huella-anterior", huellaAnterior] : []),
+    ],
+    { encoding: "utf8", timeout: 120000, stdio: ["ignore", "pipe", "ignore"] },
+  );
+  const linea = String(r.stdout || "").trim().split("\n").filter(Boolean).pop() || "";
+  try {
+    return JSON.parse(linea);
+  } catch (_) {
+    return { decision: null, error_type: r.error ? r.error.code || "ERROR_AL_EJECUTAR" : `SALIDA_${r.status}` };
   }
 }
 
@@ -168,8 +203,13 @@ async function main() {
   };
 
   const d = aplicar ? new Descargador({ timeoutMs: 90000 }) : null;
+  // Nombre (huella, solo en memoria) y cédula del último PDF aceptado: el mismo nombre con otra cédula se rechaza.
+  let ultimoAceptado = { huella: "", cedula: "" };
   const cache = new Map(); // (cédula|fecha) -> ruta ya regenerada, para CC repetidos (sin guardar PDFs en memoria)
-  const resumen = { encontrados: incompletos.length, reemplazados: 0, datos_cambiaron: 0, simulados: 0, fallidos: 0, ya_regenerados: 0 };
+  const resumen = {
+    encontrados: incompletos.length, reemplazados: 0, datos_cambiaron: 0, simulados: 0, fallidos: 0, ya_regenerados: 0,
+    nombre_no_coincide: 0, nombre_sin_validar: 0,
+  };
   let procesados = 0;
   try {
     for (const item of incompletos) {
@@ -205,23 +245,66 @@ async function main() {
       const tmpCheck = path.join(path.dirname(item.path), `.${path.basename(item.path)}.nuevo.part`);
       try {
         const clave = `${datos.cedula}|${datos.fecha}`;
-        let nuevo = cache.has(clave) ? fs.readFileSync(cache.get(clave)) : null;
-        if (!nuevo) {
-          nuevo = await descargarConEspera(d, datos.cedula, datos.fecha);
-          await esperar(pausa);
-        }
-        if (!pdfCompleto(nuevo)) throw new Error("PDF nuevo incompleto (%%EOF)");
-        if (contarImagenes(nuevo) < IMAGENES_ESPERADAS) throw new Error("PDF nuevo sigue sin imágenes");
-        fs.writeFileSync(tmpCheck, nuevo, { mode: item.mode });
+        let nuevo;
         let datosNuevo;
-        try {
-          datosNuevo = datosConsulta(textoPdf(tmpCheck));
-        } catch (_) {
-          datosNuevo = null;
+        let validacion;
+        let huellaAnterior = "";
+        for (let intento = 1; ; intento += 1) {
+          nuevo = intento === 1 && cache.has(clave) ? fs.readFileSync(cache.get(clave)) : null;
+          if (!nuevo) {
+            nuevo = await descargarConEspera(d, datos.cedula, datos.fecha);
+            await esperar(pausa);
+          }
+          if (!pdfCompleto(nuevo)) throw new Error("PDF nuevo incompleto (%%EOF)");
+          if (contarImagenes(nuevo) < IMAGENES_ESPERADAS) throw new Error("PDF nuevo sigue sin imágenes");
+          fs.writeFileSync(tmpCheck, nuevo, { mode: item.mode });
+          try {
+            datosNuevo = datosConsulta(textoPdf(tmpCheck));
+          } catch (_) {
+            datosNuevo = null;
+          }
+          if (!datosNuevo || datosNuevo.cedula !== datos.cedula || datosNuevo.fecha !== datos.fecha) {
+            throw new Error("PDF nuevo no coincide en cédula/fecha");
+          }
+
+          validacion = validarNombre(
+            tmpCheck, datos.cedula, tramite,
+            ultimoAceptado.cedula !== datos.cedula ? ultimoAceptado.huella : "",
+          );
+          validacion.intento = intento;
+          if (validacion.decision === "ACEPTAR") break;
+          if (validacion.decision !== "RECHAZAR") {
+            // Sin validación no se reemplaza: el CC viejo queda como está y se reintenta en otra corrida.
+            throw new Error(`no se pudo validar el nombre (${validacion.error_type || "sin respuesta"})`);
+          }
+          const intentosMaximos = 1 + Math.max(0, Number(validacion.reintentos) || 0);
+          // mismo_nombre...: el portal devolvió el mismo nombre con un navegador nuevo (no es mezcla con la consulta anterior).
+          registrar({
+            ...base,
+            estado: "PDF_NOMBRE_NO_COINCIDE",
+            intento,
+            intentos_maximos: intentosMaximos,
+            nombre_puntaje: validacion.nombre_puntaje,
+            nombre_fuente: validacion.nombre_fuente,
+            nombre_motivo: validacion.nombre_motivo || "",
+            nombre_puntaje_otra: validacion.nombre_puntaje_otra === undefined ? null : validacion.nombre_puntaje_otra,
+            umbral: validacion.umbral,
+            ...(intento > 1
+              ? { mismo_nombre_que_intento_anterior: !!validacion.huella_nombre && validacion.huella_nombre === huellaAnterior }
+              : {}),
+          });
+          huellaAnterior = validacion.huella_nombre || "";
+          fs.rmSync(tmpCheck, { force: true });
+          if (intento >= intentosMaximos) {
+            resumen.nombre_no_coincide += 1;
+            throw new Error(
+              `el nombre del PDF nuevo no corresponde a la persona (${validacion.nombre_motivo || "PUNTAJE_BAJO"}, puntaje ${validacion.nombre_puntaje}, ${intento} intentos)`,
+            );
+          }
+          await d.cerrar(); // el siguiente intento abre un navegador nuevo (descargar() lo relanza)
         }
-        if (!datosNuevo || datosNuevo.cedula !== datos.cedula || datosNuevo.fecha !== datos.fecha) {
-          throw new Error(`PDF nuevo no coincide en cédula/fecha: ${JSON.stringify(datosNuevo)}`);
-        }
+        if (validacion.nombre_puntaje === null || validacion.nombre_puntaje === undefined) resumen.nombre_sin_validar += 1;
+        if (validacion.huella_nombre) ultimoAceptado = { huella: validacion.huella_nombre, cedula: datos.cedula };
 
         const viejo = fs.readFileSync(item.path);
         const backupDir = path.join(PROJECT_ROOT, "logs", "backup_cc_reemplazados", tramite, `${runId}_reparacion`);
@@ -240,6 +323,10 @@ async function main() {
           nombre_despues: datosNuevo.nombre,
           datos_cambiaron: datosNuevo.nombre !== datos.nombre,
           imagenes_despues: contarImagenes(nuevo),
+          nombre_resultado: validacion.nombre_resultado,
+          nombre_puntaje: validacion.nombre_puntaje === undefined ? null : validacion.nombre_puntaje,
+          nombre_fuente: validacion.nombre_fuente,
+          intentos_nombre: validacion.intento,
           sha256_antes: sha256(viejo),
           sha256_despues: sha256(nuevo),
           backup: backupPath,
