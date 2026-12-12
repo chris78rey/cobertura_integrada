@@ -11,6 +11,8 @@ cambiarlo aquí.
 Regla de decisión (la fija la persona responsable; no cambiarla sin preguntar):
     puntaje >= umbral (0,80)            -> ACEPTAR
     puntaje <  umbral                   -> RECHAZAR (el llamador recarga el portal y reintenta)
+    se parece más a OTRA persona del mismo trámite que a la consultada -> RECHAZAR aunque supere el umbral
+    mismo nombre que el PDF anterior aceptado, con otra cédula         -> RECHAZAR (síntoma exacto del defecto)
     sin referencia o PDF sin nombre     -> ACEPTAR, pero el llamador registra el caso
 
 Privacidad: nada de este módulo escribe nombres ni cédulas en logs. `Comparacion.para_log()` solo
@@ -39,6 +41,13 @@ SIN_NOMBRE_PDF = "SIN_NOMBRE_PDF"
 
 ACEPTAR = "ACEPTAR"
 RECHAZAR = "RECHAZAR"
+
+# Motivos de rechazo (Comparacion.motivo; "" = no hay motivo de rechazo).
+# El umbral solo no alcanza: en la calibración del auditor (202611), 32 de los 55 PDF con puntaje entre
+# 0,80 y 0,92 eran de otra persona, casi siempre un familiar del mismo trámite que comparte apellidos.
+MOTIVO_PUNTAJE_BAJO = "PUNTAJE_BAJO"
+MOTIVO_OTRA_PERSONA = "OTRA_PERSONA_DEL_TRAMITE"
+MOTIVO_IGUAL_AL_ANTERIOR = "IGUAL_A_CONSULTA_ANTERIOR"
 
 FUENTE_PACIENTES = "PACIENTES"
 FUENTE_REFERENTES = "REFERENTES"
@@ -149,6 +158,8 @@ class Comparacion:
     sin_pareja_referencia: int = 0
     sobrantes_pdf: int = 0
     detalle: list[tuple[str, str, str | None, float | None]] = field(default_factory=list, repr=False)
+    puntaje_otra: float | None = None  # mejor puntaje contra otra persona del mismo trámite
+    motivo: str = ""  # MOTIVO_*: por qué se rechaza ("" si no se rechaza)
 
     def para_log(self) -> dict[str, Any]:
         """Solo datos no personales: nunca palabras del nombre."""
@@ -160,6 +171,8 @@ class Comparacion:
             "nombre_palabras_pdf": self.palabras_pdf,
             "nombre_palabras_sin_pareja": self.sin_pareja_referencia,
             "nombre_palabras_sobrantes": self.sobrantes_pdf,
+            "nombre_motivo": self.motivo,
+            "nombre_puntaje_otra": None if self.puntaje_otra is None else round(self.puntaje_otra, 4),
         }
 
 
@@ -383,8 +396,10 @@ def comparar(referencia: Referencia | None, nombre_pdf: str, cfg: ConfigNombres 
 
 
 def decidir(comparacion: Comparacion, cfg: ConfigNombres | None = None) -> str:
-    """Regla de decisión: solo se rechaza con puntaje por debajo del umbral."""
+    """Regla de decisión: se rechaza por los motivos de `evaluar` o con puntaje por debajo del umbral."""
     cfg = cfg or ConfigNombres()
+    if comparacion.motivo in (MOTIVO_OTRA_PERSONA, MOTIVO_IGUAL_AL_ANTERIOR):
+        return RECHAZAR
     if comparacion.puntaje is None:
         return ACEPTAR  # SIN_REFERENCIA o SIN_NOMBRE_PDF: se acepta y el llamador lo registra
     return ACEPTAR if comparacion.puntaje >= cfg.umbral_aceptar else RECHAZAR
@@ -454,13 +469,57 @@ def huella_de_nombre(nombre: str, cfg: ConfigNombres | None = None) -> str:
     return hashlib.sha256(palabras.encode("utf-8")).hexdigest()[:16] if palabras else ""
 
 
-def validar_pdf(
-    pdf_path: Path, referencia: Referencia | None, cfg: ConfigNombres | None = None
+def evaluar(
+    nombre_pdf: str,
+    referencia: Referencia | None,
+    cfg: ConfigNombres | None = None,
+    otras: list[Referencia] | tuple[Referencia, ...] | None = None,
+    huella_anterior: str = "",
 ) -> tuple[Comparacion, str]:
-    """Devuelve la comparación y la huella del nombre impreso (ver `huella_de_nombre`)."""
+    """Compara el nombre impreso con la persona consultada y con las demás personas del trámite.
+
+    `otras`: nombres de referencia de las OTRAS personas del mismo trámite (sin la consultada).
+    `huella_anterior`: huella del nombre del último PDF aceptado, y solo si fue de OTRA cédula.
+    Deja en `Comparacion.motivo` la razón del rechazo, en este orden:
+      1. IGUAL_A_CONSULTA_ANTERIOR: el nombre es el del PDF anterior (de otra cédula).
+      2. OTRA_PERSONA_DEL_TRAMITE: se parece más a otra persona del trámite que a la consultada, y alguno
+         de los dos parecidos llega al umbral (si ninguno llega es simplemente un puntaje bajo).
+      3. PUNTAJE_BAJO: no llega al umbral contra la persona consultada.
+    Devuelve también la huella del nombre impreso (ver `huella_de_nombre`).
+    """
     cfg = cfg or ConfigNombres()
-    nombre = nombre_en_pdf(pdf_path, cfg)
-    return comparar(referencia, nombre, cfg), huella_de_nombre(nombre, cfg)
+    comparacion = comparar(referencia, nombre_pdf, cfg)
+    huella = huella_de_nombre(nombre_pdf, cfg)
+    if not huella:
+        return comparacion, huella  # PDF sin nombre: no hay nada que comparar
+
+    mejor_otra: float | None = None
+    for otra in otras or ():
+        puntaje_otra = comparar(otra, nombre_pdf, cfg).puntaje
+        if puntaje_otra is not None and (mejor_otra is None or puntaje_otra > mejor_otra):
+            mejor_otra = puntaje_otra
+    comparacion.puntaje_otra = mejor_otra
+
+    propio = -1.0 if comparacion.puntaje is None else comparacion.puntaje
+    if huella_anterior and huella == huella_anterior:
+        comparacion.motivo = MOTIVO_IGUAL_AL_ANTERIOR
+    elif mejor_otra is not None and mejor_otra > propio and max(mejor_otra, propio) >= cfg.umbral_aceptar:
+        comparacion.motivo = MOTIVO_OTRA_PERSONA
+    elif comparacion.puntaje is not None and comparacion.puntaje < cfg.umbral_aceptar:
+        comparacion.motivo = MOTIVO_PUNTAJE_BAJO
+    return comparacion, huella
+
+
+def validar_pdf(
+    pdf_path: Path,
+    referencia: Referencia | None,
+    cfg: ConfigNombres | None = None,
+    otras: list[Referencia] | tuple[Referencia, ...] | None = None,
+    huella_anterior: str = "",
+) -> tuple[Comparacion, str]:
+    """Lee el nombre impreso en el PDF y lo evalúa (ver `evaluar`). Devuelve la comparación y la huella."""
+    cfg = cfg or ConfigNombres()
+    return evaluar(nombre_en_pdf(pdf_path, cfg), referencia, cfg, otras, huella_anterior)
 
 
 # ----------------------------------------------------------------------------------------------
@@ -517,6 +576,7 @@ def obtener_referencias(
     cedulas: list[str] | tuple[str, ...] | set[str],
     dig_tramite: str = "",
     timeout_segundos: int = 30,
+    incluir_personas_del_tramite: bool = False,
 ) -> dict[str, Referencia]:
     """Nombre de referencia de cada cédula (las que no tienen ninguno no aparecen en el resultado).
 
@@ -525,6 +585,9 @@ def obtener_referencias(
       2. Para la cédula del titular del trámite: SIS.PACIENTES por NUMERO_HC = DIG_HC.
       3. SIS.REFERENTES (NOMBRE) con PCN_NUMERO_HC = DIG_HC del trámite y esa cédula.
     Los pasos 2 y 3 necesitan `dig_tramite`. Solo ejecuta SELECT. Lanza excepción si Oracle falla.
+
+    Con `incluir_personas_del_tramite` se agregan a la búsqueda el titular y los dependientes del trámite
+    (DIG_CEDULA, DIG_DEPENDIENTE_01/02), para poder comparar un PDF contra las demás personas del trámite.
     """
     from src.oracle_jdbc import oracle_connect  # import tardío: las pruebas del algoritmo no necesitan JDBC
 
@@ -536,6 +599,19 @@ def obtener_referencias(
     conn = None
     try:
         conn = oracle_connect(username, password)
+
+        if incluir_personas_del_tramite and str(dig_tramite or "").strip():
+            for fila in _consultar(
+                conn,
+                """
+                SELECT TRIM(d.dig_cedula), TRIM(d.dig_dependiente_01), TRIM(d.dig_dependiente_02)
+                  FROM digitalizacion.digitalizacion d
+                 WHERE TO_CHAR(d.dig_tramite) = ?
+                """,
+                [str(dig_tramite).strip()],
+                timeout_segundos,
+            ):
+                pendientes = _solo_cedulas([*pendientes, *("".join(str(c).split()) for c in fila)])
 
         conjunto = set(pendientes)
         for bloque in _bloques(pendientes):

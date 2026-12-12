@@ -1450,6 +1450,23 @@ def _run_node_pdf_generator(
 
 PREFIJO_PDF_SIN_VALIDAR = "SINVALIDAR_"
 
+# Nombre (huella) y cédula del último PDF aceptado en este proceso. Si el PDF siguiente trae el mismo
+# nombre con otra cédula, es el síntoma exacto del defecto del portal y se rechaza.
+_ULTIMO_PDF_ACEPTADO: dict[str, str] = {"huella": "", "cedula": ""}
+
+
+def _otras_referencias(
+    referencias: dict[str, validacion_nombre.Referencia] | None, cedula: str, cedulas_del_tramite: list[str]
+) -> list[validacion_nombre.Referencia]:
+    """Nombres de referencia de las demás personas del mismo trámite (sin la consultada)."""
+    propia = str(cedula or "").strip()
+    vistas: dict[str, None] = {}
+    for c in cedulas_del_tramite:
+        c = str(c or "").strip()
+        if c and c != propia:
+            vistas.setdefault(c, None)
+    return [referencias[c] for c in vistas if referencias and c in referencias]
+
 
 def _referencias_nombre(
     username: str,
@@ -1482,6 +1499,7 @@ def _generar_pdf_validando_nombre(
     referencia: validacion_nombre.Referencia | None,
     cfg_nombre: validacion_nombre.ConfigNombres,
     registrar: Callable[[str, dict[str, Any]], None] | None = None,
+    otras_referencias: list[validacion_nombre.Referencia] | None = None,
 ) -> dict[str, Any]:
     """Genera el PDF y solo lo deja en su ruta definitiva si el nombre impreso corresponde a la persona.
 
@@ -1490,6 +1508,8 @@ def _generar_pdf_validando_nombre(
       - puntaje >= umbral: se mueve a la ruta definitiva.
       - puntaje <  umbral: se borra, se reinicia el navegador del portal y se reintenta; agotados los
         reintentos devuelve ok=False con categoria=NOMBRE_NO_COINCIDE y no queda ningún PDF.
+      - se parece más a otra persona del trámite (`otras_referencias`), o trae el mismo nombre que el
+        PDF anterior aceptado con otra cédula: se rechaza igual, aunque supere el umbral.
       - sin referencia o PDF sin nombre: se acepta y se registra.
     Los eventos no llevan nombres ni cédulas: solo intento, puntaje y conteos.
     """
@@ -1538,7 +1558,13 @@ def _generar_pdf_validando_nombre(
             _borrar_provisionales()
             return ultimo  # fallo de generación: sigue el flujo de errores de siempre
 
-        comparacion, huella = validacion_nombre.validar_pdf(pdf_provisional, referencia, cfg_nombre)
+        cedula_actual = str(cedula or "").strip()
+        huella_previa = (
+            _ULTIMO_PDF_ACEPTADO["huella"] if _ULTIMO_PDF_ACEPTADO["cedula"] != cedula_actual else ""
+        )
+        comparacion, huella = validacion_nombre.validar_pdf(
+            pdf_provisional, referencia, cfg_nombre, otras=otras_referencias, huella_anterior=huella_previa
+        )
         ultima_comparacion = comparacion
         datos_log = {"intento": intento, "intentos_maximos": intentos_totales, **comparacion.para_log()}
         if intento > 1:
@@ -1558,6 +1584,8 @@ def _generar_pdf_validando_nombre(
             if json_provisional.exists():
                 os.replace(json_provisional, expected_pdf_path.with_suffix(".json"))
             ultimo["validacion_nombre"] = datos_log
+            if huella:
+                _ULTIMO_PDF_ACEPTADO["huella"], _ULTIMO_PDF_ACEPTADO["cedula"] = huella, cedula_actual
             return ultimo
 
         _borrar_provisionales()
@@ -1729,6 +1757,9 @@ def generar_hojas_cobertura_por_id(
                 referencia=(referencias_nombre or {}).get(str(cedula).strip()),
                 cfg_nombre=cfg_nombre,
                 registrar=_registrar_nombre,
+                otras_referencias=_otras_referencias(
+                    referencias_nombre, cedula, [r["cedula"] for r in registros if r["planilla"] == planilla]
+                ),
             )
 
             if result["ok"] and pdf_path.exists():
@@ -2788,6 +2819,9 @@ def generar_coberturas_automaticas_desde_mes(
                         referencia=(referencias_nombre or {}).get(c),
                         cfg_nombre=cfg_nombre,
                         registrar=_registrar_nombre,
+                        otras_referencias=_otras_referencias(
+                            referencias_nombre, c, [item["cedula"] for item in cedulas_a_generar]
+                        ),
                     )
 
                     ultimo_segundos_pdf = time.monotonic() - inicio_pdf

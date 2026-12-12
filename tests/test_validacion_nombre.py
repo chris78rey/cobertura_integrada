@@ -8,6 +8,9 @@ import unittest
 from src.validacion_nombre import (
     ACEPTAR,
     COINCIDE,
+    MOTIVO_IGUAL_AL_ANTERIOR,
+    MOTIVO_OTRA_PERSONA,
+    MOTIVO_PUNTAJE_BAJO,
     NO_COINCIDE,
     RECHAZAR,
     REVISAR,
@@ -18,6 +21,7 @@ from src.validacion_nombre import (
     cargar_config,
     comparar,
     decidir,
+    evaluar,
     jaro_winkler,
     levenshtein,
     nombre_en_texto_pdf,
@@ -152,6 +156,67 @@ class Bordes(unittest.TestCase):
         texto = repr(c.para_log()) + repr(c)
         for palabra in ("PEREZ", "GOMEZ", "JUAN", "CARLOS", "ZAMBRANO", "VERA", "LUISA"):
             self.assertNotIn(palabra, texto)
+
+
+class OtrasPersonasYConsultaAnterior(unittest.TestCase):
+    """Reglas que no dependen solo del umbral. Datos ficticios."""
+
+    HIJO = Referencia.de_pacientes("ROJAS", "MENA", "CARLOS", "ANDRES")
+    MADRE = Referencia.de_pacientes("MENA", "ROJAS", "CARLA", "ANDREA")
+    HERMANO = Referencia.de_pacientes("ROJAS", "MENA", "CARLOS", "ADRIAN")
+
+    def test_nombre_de_otra_persona_del_tramite(self):
+        # El PDF trae el nombre del hermano: contra el hijo supera el umbral, pero se parece más al hermano.
+        c, _ = evaluar("ROJAS MENA CARLOS ADRIAN", self.HIJO, CFG, otras=[self.MADRE, self.HERMANO])
+        self.assertGreaterEqual(c.puntaje, CFG.umbral_aceptar)
+        self.assertGreater(c.puntaje_otra, c.puntaje)
+        self.assertEqual(c.motivo, MOTIVO_OTRA_PERSONA)
+        self.assertEqual(decidir(c, CFG), RECHAZAR)
+
+    def test_nombre_propio_con_familiares_parecidos_se_acepta(self):
+        c, _ = evaluar("ROJAS MENA CARLOS ANDRES", self.HIJO, CFG, otras=[self.MADRE, self.HERMANO])
+        self.assertEqual(c.motivo, "")
+        self.assertEqual(decidir(c, CFG), ACEPTAR)
+
+    def test_empate_con_otra_persona_no_rechaza(self):
+        # Padre e hijo con el mismo nombre: no se puede distinguir, no es motivo de rechazo.
+        c, _ = evaluar("ROJAS MENA CARLOS ANDRES", self.HIJO, CFG, otras=[self.HIJO])
+        self.assertEqual(decidir(c, CFG), ACEPTAR)
+
+    def test_sin_referencia_propia_pero_es_otra_persona_del_tramite(self):
+        c, _ = evaluar("MENA ROJAS CARLA ANDREA", None, CFG, otras=[self.MADRE])
+        self.assertEqual(c.resultado, SIN_REFERENCIA)
+        self.assertEqual(c.motivo, MOTIVO_OTRA_PERSONA)
+        self.assertEqual(decidir(c, CFG), RECHAZAR)
+
+    def test_sin_referencia_y_no_se_parece_a_nadie_se_acepta(self):
+        c, _ = evaluar("VERA LUNA PEDRO JOSE", None, CFG, otras=[self.MADRE])
+        self.assertEqual(c.motivo, "")
+        self.assertEqual(decidir(c, CFG), ACEPTAR)
+
+    def test_igual_a_la_consulta_anterior(self):
+        _, huella = evaluar("VERA LUNA PEDRO JOSE", None, CFG)
+        # Mismo nombre que el PDF anterior (de otra cédula), aunque no haya referencia para comparar.
+        c, _ = evaluar("Vera Luna Pedro José", None, CFG, huella_anterior=huella)
+        self.assertEqual(c.motivo, MOTIVO_IGUAL_AL_ANTERIOR)
+        self.assertEqual(decidir(c, CFG), RECHAZAR)
+        c, _ = evaluar("ROJAS MENA CARLOS ANDRES", self.HIJO, CFG, huella_anterior=huella)
+        self.assertEqual(decidir(c, CFG), ACEPTAR)
+
+    def test_puntaje_bajo_y_pdf_sin_nombre(self):
+        c, _ = evaluar("VERA LUNA PEDRO JOSE", self.HIJO, CFG, otras=[self.MADRE])
+        self.assertEqual(c.motivo, MOTIVO_PUNTAJE_BAJO)
+        self.assertEqual(decidir(c, CFG), RECHAZAR)
+        c, huella = evaluar("", self.HIJO, CFG, otras=[self.MADRE], huella_anterior="abc")
+        self.assertEqual((c.resultado, c.motivo, huella), (SIN_NOMBRE_PDF, "", ""))
+        self.assertEqual(decidir(c, CFG), ACEPTAR)
+
+    def test_log_sin_datos_personales(self):
+        c, _ = evaluar("ROJAS MENA CARLOS ADRIAN", self.HIJO, CFG, otras=[self.HERMANO])
+        texto = str(c.para_log())
+        for palabra in ("ROJAS", "MENA", "CARLOS", "ADRIAN"):
+            self.assertNotIn(palabra, texto)
+        self.assertEqual(c.para_log()["nombre_motivo"], MOTIVO_OTRA_PERSONA)
 
 
 class Configuracion(unittest.TestCase):

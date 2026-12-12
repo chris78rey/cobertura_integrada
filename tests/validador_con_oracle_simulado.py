@@ -18,7 +18,7 @@ REFERENCIAS = {
 }
 
 
-def referencias_simuladas(usuario, clave, cedulas, dig_tramite="", timeout_segundos=30):
+def referencias_simuladas(usuario, clave, cedulas, dig_tramite="", timeout_segundos=30, **_):
     if os.environ.get("ORACLE_SIMULADO_FALLA") == "1":
         raise RuntimeError("Oracle simulado caído")
     return {c: REFERENCIAS[c] for c in cedulas if c in REFERENCIAS}

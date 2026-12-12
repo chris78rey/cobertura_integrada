@@ -9,7 +9,9 @@ Uso:
 
 Imprime UNA línea JSON, sin nombres ni cédulas:
     {"decision": "ACEPTAR"|"RECHAZAR", "nombre_resultado": "...", "nombre_puntaje": 0.97, "nombre_fuente": "...",
-     "umbral": 0.8, "reintentos": 3, "huella_nombre": "9f2c..."}
+     "umbral": 0.8, "reintentos": 3, "huella_nombre": "9f2c...", "nombre_motivo": "", "nombre_puntaje_otra": null}
+`nombre_motivo` dice por qué se rechaza: PUNTAJE_BAJO, OTRA_PERSONA_DEL_TRAMITE (se parece más a otra
+persona del trámite) o IGUAL_A_CONSULTA_ANTERIOR (mismo nombre que --huella-anterior).
 `huella_nombre` resume el nombre impreso para saber si dos intentos trajeron el mismo nombre. Es para
 compararla en memoria: quien llame NO debe escribirla en logs.
 
@@ -37,6 +39,11 @@ def main() -> int:
     parser.add_argument("--pdf", required=True)
     parser.add_argument("--cedula", required=True)
     parser.add_argument("--tramite", default="")
+    parser.add_argument(
+        "--huella-anterior",
+        default="",
+        help="huella_nombre del último PDF aceptado, solo si fue de OTRA cédula (mismo nombre = rechazo)",
+    )
     args = parser.parse_args()
 
     try:
@@ -63,12 +70,17 @@ def main() -> int:
         clave = os.environ.get("ORACLE_AUTO_PASSWORD", "").strip()
         if not usuario or not clave:
             raise RuntimeError("faltan ORACLE_AUTO_USER / ORACLE_AUTO_PASSWORD")
-        referencias = vn.obtener_referencias(usuario, clave, [cedula], dig_tramite=tramite)
+        referencias = vn.obtener_referencias(
+            usuario, clave, [cedula], dig_tramite=tramite, incluir_personas_del_tramite=True
+        )
     except Exception as exc:
         print(json.dumps({**base, "decision": None, "error_type": exc.__class__.__name__}))
         return SALIDA_ERROR
 
-    comparacion, huella = vn.validar_pdf(pdf, referencias.get(cedula), cfg)
+    otras = [ref for c, ref in referencias.items() if c != cedula]
+    comparacion, huella = vn.validar_pdf(
+        pdf, referencias.get(cedula), cfg, otras=otras, huella_anterior=args.huella_anterior.strip()
+    )
     decision = vn.decidir(comparacion, cfg)
     print(json.dumps({**base, "decision": decision, **comparacion.para_log(), "huella_nombre": huella}))
     return SALIDA_ACEPTAR if decision == vn.ACEPTAR else SALIDA_RECHAZAR
