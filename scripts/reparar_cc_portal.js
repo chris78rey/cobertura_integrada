@@ -120,6 +120,11 @@ function textoPdf(pdfPath) {
   return execFileSync("pdftotext", ["-layout", pdfPath, "-"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
 }
 
+// true si alguna fila de la cobertura dice "Servicio no disponible".
+function servicioNoDisponible(texto) {
+  return /servicio\s+no\s+disponible/i.test(String(texto || ""));
+}
+
 // Cédula, fecha (YYYY-MM-DD) y nombre con los que se generó el PDF.
 function datosConsulta(texto) {
   const lineas = texto.split("\n").map((l) => l.trim());
@@ -258,13 +263,20 @@ async function main() {
           if (!pdfCompleto(nuevo)) throw new Error("PDF nuevo incompleto (%%EOF)");
           if (contarImagenes(nuevo) < IMAGENES_ESPERADAS) throw new Error("PDF nuevo sigue sin imágenes");
           fs.writeFileSync(tmpCheck, nuevo, { mode: item.mode });
+          let textoNuevo = "";
           try {
-            datosNuevo = datosConsulta(textoPdf(tmpCheck));
+            textoNuevo = textoPdf(tmpCheck);
+            datosNuevo = datosConsulta(textoNuevo);
           } catch (_) {
             datosNuevo = null;
           }
           if (!datosNuevo || datosNuevo.cedula !== datos.cedula || datosNuevo.fecha !== datos.fecha) {
             throw new Error("PDF nuevo no coincide en cédula/fecha");
+          }
+          // El portal no pudo consultar a alguna institución (IESS, ISSFA, ISSPOL): ese PDF no sirve
+          // como cobertura y además sale sin nombre. No se reemplaza; se reintenta en otra corrida.
+          if (servicioNoDisponible(textoNuevo)) {
+            throw new Error("el portal respondió «Servicio no disponible» en alguna institución");
           }
 
           validacion = validarNombre(
