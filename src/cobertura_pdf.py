@@ -163,8 +163,23 @@ def _json_portal_indica_servicio_no_disponible(json_path: Path) -> bool:
     return _texto_indica_servicio_no_disponible(data)
 
 
+def _pdf_texto_indica_servicio_no_disponible(pdf_path: Path) -> bool:
+    """True si el PDF dice "Servicio no disponible" en alguna fila (el portal no pudo consultar a una institución).
+
+    El modo original (el PDF que entrega el portal) no deja JSON acompañante, así que hay que leer el PDF.
+    Si no se puede leer el texto devuelve False: esta revisión nunca bloquea por un fallo propio.
+    """
+    try:
+        texto = validacion_nombre.texto_de_pdf(pdf_path)
+    except Exception:
+        return False
+    return _texto_indica_servicio_no_disponible(" ".join(texto.split()))
+
+
 def _pdf_resultado_indica_servicio_no_disponible(pdf_path: Path) -> bool:
-    return _json_portal_indica_servicio_no_disponible(pdf_path.with_suffix(".json"))
+    return _json_portal_indica_servicio_no_disponible(
+        pdf_path.with_suffix(".json")
+    ) or _pdf_texto_indica_servicio_no_disponible(pdf_path)
 
 
 def _next_cc_output_name(
@@ -620,6 +635,7 @@ def _limitar_texto(value, max_chars=1200):
 
 
 CATEGORIA_NOMBRE_NO_COINCIDE = "NOMBRE_NO_COINCIDE"
+CATEGORIA_SERVICIO_NO_DISPONIBLE = "SERVICIO_NO_DISPONIBLE"
 
 
 def _diagnosticar_fallo_pdf(
@@ -633,6 +649,24 @@ def _diagnosticar_fallo_pdf(
     error = _limitar_texto(result_node.get("error", ""))
 
     texto = f"{error}\n{stderr}\n{stdout}".lower()
+
+    if result_node.get("categoria") == CATEGORIA_SERVICIO_NO_DISPONIBLE:
+        return {
+            "categoria": CATEGORIA_SERVICIO_NO_DISPONIBLE,
+            "causa": "El portal respondió 'Servicio no disponible' en alguna institución (IESS, ISSFA o ISSPOL): el PDF no sirve como cobertura.",
+            "sugerencia": (
+                "El PDF no se guardó. El trámite queda para reintento; si se repite todo el día, "
+                "el servicio de esa institución está caído y hay que esperar."
+            ),
+            "cedula": cedula,
+            "fecha": fecha,
+            "pdf_esperado": str(pdf_path),
+            "stdout": "",
+            "stderr": "",
+            "error_tecnico": error,
+            "attempts": str(result_node.get("attempts", "")),
+            "returncode": str(result_node.get("returncode", "")),
+        }
 
     if result_node.get("categoria") == CATEGORIA_NOMBRE_NO_COINCIDE:
         return {
@@ -1557,6 +1591,23 @@ def _generar_pdf_validando_nombre(
         if not (ultimo.get("ok") and pdf_provisional.exists() and pdf_provisional.stat().st_size > 0):
             _borrar_provisionales()
             return ultimo  # fallo de generación: sigue el flujo de errores de siempre
+
+        # Antes que el nombre: con "Servicio no disponible" el PDF sale además sin nombre, y un PDF sin
+        # nombre se aceptaría. Reintentar enseguida no sirve (el servicio sigue caído): el trámite queda
+        # para el reintento normal.
+        if _pdf_texto_indica_servicio_no_disponible(pdf_provisional):
+            _borrar_provisionales()
+            _registrar("PDF_SERVICIO_NO_DISPONIBLE", {"intento": intento, "intentos_maximos": intentos_totales})
+            return {
+                "ok": False,
+                "categoria": CATEGORIA_SERVICIO_NO_DISPONIBLE,
+                "error": "servicio no disponible: el portal no pudo consultar a alguna institución. No se guardó el PDF.",
+                "stdout": "",
+                "stderr": "",
+                "returncode": ultimo.get("returncode", -1),
+                "attempts": ultimo.get("attempts", intento),
+                "cmd": ultimo.get("cmd", ""),
+            }
 
         cedula_actual = str(cedula or "").strip()
         huella_previa = (

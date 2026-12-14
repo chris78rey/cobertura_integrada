@@ -37,7 +37,7 @@ class GeneracionConValidacion(unittest.TestCase):
     def _reinicio(self):
         self.reinicios += 1
 
-    def _generar(self, nombres_por_intento, *, referencia=REFERENCIA, cfg=None, falla=False, con_json=False):
+    def _generar(self, nombres_por_intento, *, referencia=REFERENCIA, cfg=None, falla=False, con_json=False, sin_servicio=False):
         """nombres_por_intento: el nombre que 'devuelve el portal' en cada consulta sucesiva."""
 
         def generador_simulado(**kw):
@@ -48,7 +48,7 @@ class GeneracionConValidacion(unittest.TestCase):
             destino = kw["output_dir"] / f"{kw['output_name']}.pdf"
             self.assertEqual(destino, kw["expected_pdf_path"])
             self.assertNotEqual(destino, self.final, "el generador nunca debe escribir en la ruta definitiva")
-            crear_pdf(destino, cobertura(nombre))
+            crear_pdf(destino, cobertura(nombre) + (["IESS Servicio no disponible servicio no disponible"] if sin_servicio else []))
             if con_json:
                 destino.with_suffix(".json").write_text("{}", encoding="utf-8")
             return {"ok": True, "returncode": 0, "attempts": 1, "stdout": "", "stderr": "", "cmd": "node simulado"}
@@ -148,6 +148,23 @@ class GeneracionConValidacion(unittest.TestCase):
         self.assertEqual(self._archivos(), ["CC_02.pdf"])
         self.assertEqual(self._nombres_de_eventos(), ["PDF_NOMBRE_SIN_VALIDAR"])
         self.assertEqual(self.eventos[0][1]["nombre_resultado"], "SIN_NOMBRE_PDF")
+
+    def test_servicio_no_disponible_no_se_guarda(self):
+        # El portal no pudo consultar a una institución: el PDF sale sin nombre y con esa fila caída.
+        r = self._generar([None], sin_servicio=True)
+        self.assertFalse(r["ok"])
+        self.assertEqual(r["categoria"], cobertura_pdf.CATEGORIA_SERVICIO_NO_DISPONIBLE)
+        self.assertIn("servicio no disponible", r["error"])
+        self.assertEqual(self._archivos(), [])
+        self.assertEqual((self.llamadas, self.reinicios), (1, 0))  # no reintenta enseguida
+        self.assertEqual(self._nombres_de_eventos(), ["PDF_SERVICIO_NO_DISPONIBLE"])
+        d = cobertura_pdf._diagnosticar_fallo_pdf(result_node=r, pdf_path=self.final, cedula="1700000001", fecha="2026-11-08")
+        self.assertEqual(d["categoria"], cobertura_pdf.CATEGORIA_SERVICIO_NO_DISPONIBLE)
+
+    def test_servicio_no_disponible_aunque_traiga_nombre(self):
+        r = self._generar(["PEREZ GOMEZ JUAN CARLOS"], sin_servicio=True)
+        self.assertFalse(r["ok"])
+        self.assertEqual(self._archivos(), [])
 
     def test_fallo_del_generador_sigue_el_flujo_de_siempre(self):
         r = self._generar([], falla=True)
