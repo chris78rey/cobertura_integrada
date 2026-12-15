@@ -20,10 +20,15 @@
 //   node scripts/reparar_cc_portal.js --aplicar [--lista archivo.txt] [--limite 20] [--desde 2026-11-18]
 //        [--raiz /data_nuevo/repo_grande/data/datos] [--pausa 1500]
 //        [--creado-antes 2026-11-28T20:17:21Z] [--minutos 570]
+//        [--reintentos-al-final 2] [--pausa-reintento 10]
 // Los "sin_imagenes" se detectan solos (idempotente). Con --creado-antes se omiten los PDF cuya fecha de
 // creación ya es posterior (regenerados por el worker corregido): así la misma lista se puede correr
 // varias noches seguidas. --minutos deja de tomar PDFs nuevos pasado ese tiempo; SIGTERM/SIGINT también
 // terminan ordenadamente después del PDF en curso.
+// --reintentos-al-final N: al terminar la lista vuelve a intentar las que fallaron (portal lento, sin
+// respuesta, «Servicio no disponible», sin logos...), hasta N rondas más, esperando --pausa-reintento
+// minutos (10 por defecto) antes de cada ronda. No reintenta las que fallaron por el nombre (las debe ver
+// una persona) ni las que no tienen cédula/fecha legibles. Sin la opción se comporta como siempre.
 
 const fs = require("fs");
 const path = require("path");
@@ -190,6 +195,8 @@ async function main() {
   const pausa = Number(args.pausa || 1500);
   const creadoAntesMs = args["creado-antes"] ? Date.parse(args["creado-antes"]) : NaN;
   if (args["creado-antes"] && Number.isNaN(creadoAntesMs)) throw new Error("--creado-antes inválido");
+  const rondas = 1 + Math.max(0, Math.floor(Number(args["reintentos-al-final"] || 0)) || 0);
+  const pausaRondaMs = Math.max(0, Number(args["pausa-reintento"] ?? 10)) * 60000;
   const finMs = Number(args.minutos || 0) > 0 ? Date.now() + Number(args.minutos) * 60000 : Infinity;
   let detener = false;
   for (const sig of ["SIGTERM", "SIGINT"]) process.on(sig, () => { detener = true; });
@@ -216,11 +223,22 @@ async function main() {
     nombre_no_coincide: 0, nombre_sin_validar: 0,
   };
   let procesados = 0;
+  resumen.recuperados_en_reintento = 0;
+  let cola = incompletos;
+  let cortar = false;
   try {
-    for (const item of incompletos) {
-      if (limite && procesados >= limite) break;
+   for (let ronda = 1; ronda <= rondas && cola.length && !cortar; ronda += 1) {
+    const fallidosRonda = [];
+    if (ronda > 1) {
+      console.error(`[${ahora()}] ronda ${ronda} de ${rondas}: se reintentan ${cola.length} que fallaron; espera de ${pausaRondaMs / 60000} min`);
+      const finEspera = Date.now() + pausaRondaMs;
+      while (Date.now() < finEspera && !detener && Date.now() < finMs) await esperar(5000);
+    }
+    for (const item of cola) {
+      if (limite && procesados >= limite) { cortar = true; break; }
       if (detener || Date.now() >= finMs) {
         console.error(`[${ahora()}] fin de la ventana de trabajo; se continúa en la próxima corrida`);
+        cortar = true;
         break;
       }
       if (!Number.isNaN(creadoAntesMs) && !(fechaCreacion(item.path) < creadoAntesMs)) {
@@ -230,7 +248,7 @@ async function main() {
       procesados += 1;
       if (procesados % 100 === 0) console.error(`[${ahora()}] avance ${JSON.stringify(resumen)}`);
       const tramite = path.basename(path.dirname(item.path));
-      const base = { archivo: item.path, tramite, motivo: item.motivo, imagenes_antes: item.imagenes };
+      const base = { archivo: item.path, tramite, motivo: item.motivo, imagenes_antes: item.imagenes, ...(ronda > 1 ? { ronda } : {}) };
       let datos;
       try {
         datos = datosConsulta(textoPdf(item.path));
@@ -327,6 +345,7 @@ async function main() {
         fs.renameSync(tmpCheck, item.path); // atómico: nunca queda un CC a medias
         cache.set(clave, item.path);
         resumen.reemplazados += 1;
+        if (ronda > 1) resumen.recuperados_en_reintento += 1;
         if (datosNuevo.nombre !== datos.nombre) resumen.datos_cambiaron += 1;
         registrar({
           ...base,
@@ -346,9 +365,13 @@ async function main() {
       } catch (error) {
         fs.rmSync(tmpCheck, { force: true });
         resumen.fallidos += 1;
-        registrar({ ...base, ...datos, estado: "FALLIDO", error: String(error.message).split("\n")[0] });
+        const mensaje = String(error.message).split("\n")[0];
+        registrar({ ...base, ...datos, estado: "FALLIDO", error: mensaje });
+        if (!mensaje.startsWith("el nombre del PDF nuevo no corresponde")) fallidosRonda.push(item);
       }
     }
+    cola = fallidosRonda;
+   }
   } finally {
     if (d) await d.cerrar();
   }

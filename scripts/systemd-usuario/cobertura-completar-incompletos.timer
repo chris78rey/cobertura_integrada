@@ -1,0 +1,11 @@
+[Unit]
+Description=Coberturas - devolver a pendiente los trámites incompletos, cada noche a las 04:45 (hora de Guayaquil)
+
+[Timer]
+# El servidor está en UTC: 09:45 UTC = 04:45 en Guayaquil, después de la auditoría nocturna (04:30).
+OnCalendar=*-*-* 09:45:00 UTC
+AccuracySec=1min
+Unit=cobertura-completar-incompletos.service
+
+[Install]
+WantedBy=timers.target

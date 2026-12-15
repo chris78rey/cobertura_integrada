@@ -1,0 +1,12 @@
+[Unit]
+Description=Coberturas - devolver a pendiente los trámites incompletos que encontró la auditoría nocturna
+
+[Service]
+Type=oneshot
+WorkingDirectory=/data_nuevo/cobertura_integrada
+Environment=JAVA_TOOL_OPTIONS=-Doracle.jdbc.timezoneAsRegion=false
+# Espera a que termine la auditoría nocturna (mismo bloqueo); el script solo usa la auditoría de hoy.
+ExecStart=/usr/bin/flock -w 10800 /data_nuevo/auditor_salida/nocturna/.nocturna.lock /data_nuevo/cobertura_integrada/venv/bin/python scripts/completar_tramites_incompletos.py --aplicar
+Nice=10
+TimeoutStartSec=4h
+UMask=0077

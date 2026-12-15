@@ -269,6 +269,7 @@ def actualizar_cobertura_por_tramite_valor(
     password: str,
     dig_tramite: str,
     valor: str,
+    solo_si_actual: str = "",
 ) -> dict:
     """
     Actualiza DIG_COBERTURA con un valor controlado usando DIG_TRAMITE como llave operativa.
@@ -436,6 +437,25 @@ def actualizar_cobertura_por_tramite_valor(
             }
 
         before = before_rows[0]
+        # solo_si_actual: no cambia nada si DIG_COBERTURA ya no tiene ese valor (p. ej. devolver a N
+        # solo los que siguen en S). Vacío = comportamiento de siempre.
+        if solo_si_actual and before.get("dig_cobertura") != str(solo_si_actual).strip().upper():
+            try:
+                java_conn.rollback()
+            except Exception:
+                pass
+            return {
+                "ok": False,
+                "affected": 0,
+                "verified": False,
+                "already_closed": False,
+                "omitido": True,
+                "error": f"DIG_COBERTURA ya no es {solo_si_actual!r}; no se cambia.",
+                "criterio": "DIG_TRAMITE",
+                "oracle_context": oracle_context,
+                "before_rows": before_rows,
+                "after_rows": after_rows,
+            }
         if before.get("dig_cobertura") == valor:
             try:
                 java_conn.rollback()

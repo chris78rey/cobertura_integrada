@@ -59,7 +59,7 @@ class RepararCcPortal(unittest.TestCase):
         for n, nombre in enumerate(nombres, start=1):
             crear_pdf(self.portal / f"{cedula}_{n}.pdf", cobertura(nombre, cedula), como_portal=True)
 
-    def _ejecutar(self, **entorno):
+    def _ejecutar(self, *extra, **entorno):
         lista = self.tmp / "lista.txt"
         lista.write_text("\n".join(str(p) for p in self.lista) + "\n", encoding="utf-8")
         env = {
@@ -71,7 +71,7 @@ class RepararCcPortal(unittest.TestCase):
         }
         r = subprocess.run(
             ["node", "-r", "./tests/descargador_simulado.js", "scripts/reparar_cc_portal.js", "--aplicar",
-             "--lista", str(lista), "--raiz", str(self.repo), "--desde", "2099-01-01", "--pausa", "0"],
+             "--lista", str(lista), "--raiz", str(self.repo), "--desde", "2099-01-01", "--pausa", "0", *extra],
             cwd=RAIZ_PROYECTO, env=env, capture_output=True, text=True, timeout=120,
         )
         self.assertEqual(r.returncode, 0, r.stderr[-800:])
@@ -128,6 +128,26 @@ class RepararCcPortal(unittest.TestCase):
         nuevos = json.dumps([x for x in registros if x["estado"] == "PDF_NOMBRE_NO_COINCIDE"])
         for palabra in PERSONAL:
             self.assertNotIn(palabra, nuevos)
+
+    def test_reintenta_al_final_las_que_fallaron(self):
+        a = self._cc_malo("9000001", "1700000001")  # 1.ª consulta: PDF sin logos; 2.ª: la correcta
+        b = self._cc_malo("9000002", "1700000002")  # siempre otra persona: no se reintenta al final
+        crear_pdf(self.portal / "1700000001_1.pdf", cobertura("PEREZ GOMEZ JUAN CARLOS", "1700000001"), como_portal=False)
+        crear_pdf(self.portal / "1700000001_2.pdf", cobertura("PEREZ GOMEZ JUAN CARLOS", "1700000001"), como_portal=True)
+        self._portal_responde("1700000002", [OTRA])
+        registros, consultas, r = self._ejecutar("--reintentos-al-final", "2", "--pausa-reintento", "0")
+        estados_a = [(x["estado"], x.get("ronda", 1)) for x in registros if Path(x["archivo"]) == a]
+        self.assertEqual(estados_a, [("FALLIDO", 1), ("REEMPLAZADO", 2)])
+        self.assertEqual(self._nombre(a), "PEREZ GOMEZ JUAN CARLOS")
+        self.assertEqual([x.get("ronda", 1) for x in registros if Path(x["archivo"]) == b and x["estado"] == "FALLIDO"], [1])
+        self.assertIn('"recuperados_en_reintento":1', r.stderr)
+
+    def test_sin_reintentos_se_comporta_como_antes(self):
+        a = self._cc_malo("9000001", "1700000001")
+        crear_pdf(self.portal / "1700000001_1.pdf", cobertura("PEREZ GOMEZ JUAN CARLOS", "1700000001"), como_portal=False)
+        crear_pdf(self.portal / "1700000001_2.pdf", cobertura("PEREZ GOMEZ JUAN CARLOS", "1700000001"), como_portal=True)
+        registros, _, _ = self._ejecutar()
+        self.assertEqual([x["estado"] for x in registros if Path(x["archivo"]) == a], ["FALLIDO"])
 
     def test_sin_validador_no_se_reemplaza(self):
         a = self._cc_malo("9000005", "1700000001")
