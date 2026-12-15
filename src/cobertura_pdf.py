@@ -569,6 +569,38 @@ def _sincronizar_tramite_inmediato(
     return sync_result
 
 
+# Intentos del trámite (mismo contador que _marcar_tramite_x_en_oracle) antes de aceptar que
+# falte la cobertura de un dependiente.
+INTENTOS_DEPENDIENTE = 3
+
+
+def _falla_permanente_de_dato(detalle: dict) -> bool:
+    """El dependiente no se puede consultar por un dato malo que no se arregla reintentando:
+    la cédula no tiene formato o el portal dice que el número de identificación no es correcto."""
+    if detalle.get("categoria") == "CEDULA_INVALIDA":
+        return True
+    texto = " ".join(str(detalle.get(k) or "") for k in ("error_tecnico", "causa", "stderr", "stdout")).lower()
+    return "no esta correcto el n" in texto or "no está correcto el n" in texto
+
+
+def _dependiente_no_bloquea(tramite: str, detalle: dict) -> bool:
+    """¿Se puede marcar el trámite como hecho aunque falle la cobertura de este dependiente?
+
+    Antes era siempre que sí, y el trámite quedaba en S con coberturas de menos y nunca se
+    reintentaba. Ahora solo si el dato del dependiente es malo (no se arregla reintentando) o si
+    el trámite ya fallo INTENTOS_DEPENDIENTE - 1 veces. En los demás casos (portal lento, sin
+    respuesta, «Servicio no disponible», sin logos...) el fallo bloquea: el trámite queda en N y se
+    reintenta en el siguiente ciclo, sin pasar a X por esto."""
+    if _falla_permanente_de_dato(detalle):
+        return True
+    try:
+        from src.auto_resume_state import obtener_fallos_tramite
+        previos = obtener_fallos_tramite(tramite)
+    except Exception:
+        return True  # si no se puede leer el contador, se mantiene el comportamiento anterior
+    return previos >= INTENTOS_DEPENDIENTE - 1
+
+
 def _marcar_tramite_x_en_oracle(
     *,
     username: str,
@@ -2785,7 +2817,7 @@ def generar_coberturas_automaticas_desde_mes(
                             "pdf_esperado": output_name,
                             "error_tecnico": "La cédula debe tener 10 dígitos.",
                         }
-                        if pdf_titular_generado and tipo_persona != "TITULAR":
+                        if pdf_titular_generado and tipo_persona != "TITULAR" and _dependiente_no_bloquea(tramite, error_en_pdf_detalle):
                             logger.event(
                                 "PDF_GENERATION_NON_BLOCKING_ERROR",
                                 index=index,
@@ -2895,7 +2927,7 @@ def generar_coberturas_automaticas_desde_mes(
                                 "pdf_esperado": output_name,
                                 "error_tecnico": "servicio no disponible",
                             }
-                            if pdf_titular_generado and tipo_persona != "TITULAR":
+                            if pdf_titular_generado and tipo_persona != "TITULAR" and _dependiente_no_bloquea(tramite, error_en_pdf_detalle):
                                 logger.event(
                                     "PDF_GENERATION_NON_BLOCKING_ERROR",
                                     index=index,
@@ -2969,7 +3001,7 @@ def generar_coberturas_automaticas_desde_mes(
                             fecha=fecha_pdf,
                         )
 
-                        if pdf_titular_generado and tipo_persona != "TITULAR":
+                        if pdf_titular_generado and tipo_persona != "TITULAR" and _dependiente_no_bloquea(tramite, error_en_pdf_detalle):
                             logger.event(
                                 "PDF_GENERATION_NON_BLOCKING_ERROR",
                                 index=index,
