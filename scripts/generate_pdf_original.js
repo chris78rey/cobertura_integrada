@@ -67,18 +67,12 @@ function safeFilename(value) {
   return String(value).replace(/[^a-zA-Z0-9_-]/g, "_");
 }
 
+// Solo se exige que sean 10 dígitos. NO se aplica el cálculo del dígito verificador ni la regla
+// del tercer dígito (0 a 5): hay cédulas reales que no los cumplen (p. ej. las de Pichincha y
+// Guayas con tercer dígito 6) y con esa regla se dejaron sin cobertura cientos de trámites.
+// Si la cédula no existe, lo dice el portal; y el nombre del PDF se valida después igual.
 function cedulaValida(c) {
-  if (!/^\d{10}$/.test(c)) return false;
-  const prov = Number(c.slice(0, 2));
-  if (prov < 1 || (prov > 24 && prov !== 30)) return false;
-  if (Number(c[2]) > 5) return false;
-  let sum = 0;
-  for (let i = 0; i < 9; i += 1) {
-    let v = Number(c[i]) * (i % 2 === 0 ? 2 : 1);
-    if (v > 9) v -= 9;
-    sum += v;
-  }
-  return (10 - (sum % 10)) % 10 === Number(c[9]);
+  return /^\d{10}$/.test(c);
 }
 
 // YYYY-MM-DD (o DD-MM-YYYY / DD/MM/YYYY) -> DD-MM-YYYY, que es lo que espera el portal.
@@ -320,7 +314,7 @@ class Descargador {
 function validarEntrada(cedula, fecha) {
   const ced = String(cedula || "").trim();
   if (!ced || !fecha) throw new Error("Usa --cedula y --fecha.");
-  if (!cedulaValida(ced)) throw new Error(`Cédula con formato/dígito verificador inválido: ${ced}`);
+  if (!cedulaValida(ced)) throw new Error(`Cédula con formato inválido (deben ser 10 dígitos): ${ced}`);
   const fechaPortal = toPortalDate(fecha);
   if (!fechaPortal) throw new Error(`Fecha no reconocida: ${fecha}`);
   return { cedula: ced, fechaPortal };
