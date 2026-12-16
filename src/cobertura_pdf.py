@@ -569,6 +569,19 @@ def _sincronizar_tramite_inmediato(
     return sync_result
 
 
+# Caída del portal: si fallan seguidas PORTAL_CAIDO_RACHA consultas por falta de respuesta del portal,
+# el portal no responde para nadie. Desde ahí, esos fallos NO cuentan como intento del trámite (no lo
+# llevan a X) y el generador espera PORTAL_CAIDO_PAUSA segundos antes de seguir. La racha vuelve a cero
+# en cuanto un trámite sale bien o falla por otra causa (el portal sí respondió).
+CATEGORIAS_FALLA_PORTAL = {"TIMEOUT", "RED_PORTAL", "PORTAL_503", "PORTAL_LIMITO_CONSULTA", "SERVICIO_NO_DISPONIBLE"}
+PORTAL_CAIDO_RACHA = max(1, int(os.environ.get("COBERTURA_PORTAL_CAIDO_RACHA", "5") or 5))
+PORTAL_CAIDO_PAUSA = max(0, int(os.environ.get("COBERTURA_PORTAL_CAIDO_PAUSA_SEGUNDOS", "300") or 0))
+
+
+def _es_falla_de_portal(detalle: dict) -> bool:
+    return str(detalle.get("categoria") or "") in CATEGORIAS_FALLA_PORTAL
+
+
 # Intentos del trámite (mismo contador que _marcar_tramite_x_en_oracle) antes de aceptar que
 # falte la cobertura de un dependiente.
 INTENTOS_DEPENDIENTE = 3
@@ -1194,7 +1207,7 @@ def _espera_limite_portal(stdout: str, stderr: str) -> int:
     return 135
 
 
-def _dormir_vigilando_parada(segundos: int) -> bool:
+def _dormir_vigilando_parada(segundos: int, motivo: str = "límite de consultas del portal") -> bool:
     """Duerme por tramos de 1 s; devuelve False si se pidió parar el proceso durante la espera.
 
     Cada ~60 s emite una señal de vida: sin ella el watchdog (10 min sin progreso) reiniciaría el
@@ -1214,7 +1227,7 @@ def _dormir_vigilando_parada(segundos: int) -> bool:
 
                 restante = max(0, int(fin - ahora))
                 heartbeat_job(
-                    detalle=f"Esperando por límite de consultas del portal ({restante // 60} min {restante % 60} s restantes).",
+                    detalle=f"Esperando por {motivo} ({restante // 60} min {restante % 60} s restantes).",
                 )
             except Exception:
                 pass  # una falla al escribir el estado no debe romper la espera
@@ -2460,6 +2473,7 @@ def generar_coberturas_automaticas_desde_mes(
     errores = 0
     errors_list: list[dict[str, str]] = []
     errores_consecutivos = 0
+    racha_portal = 0
     procesados_global = 0
     lote_numero = 0
     rondas_vacias = 0
@@ -3233,6 +3247,7 @@ def generar_coberturas_automaticas_desde_mes(
                         generados += 1
                         actualizados += 1
                         errores_consecutivos = 0
+                        racha_portal = 0
                         last_processed_status = "GENERADO_Y_ACTUALIZADO"
                         last_processed_detail = "Fila procesada correctamente y Oracle actualizado."
                         from src.auto_resume_state import reiniciar_fallos_tramite
@@ -3384,14 +3399,32 @@ def generar_coberturas_automaticas_desde_mes(
 
                     if clave_exclusion:
                         dig_id_tramite_fallidos_en_corrida.add(clave_exclusion)
-                    _marcar_tramite_x_en_oracle(
-                        username=username,
-                        password=password,
-                        tramite=tramite,
-                        motivo=err_msg,
-                        logger=logger,
-                        dig_id_tramite=dig_id_tramite,
-                    )
+                    racha_portal = racha_portal + 1 if _es_falla_de_portal(error_en_pdf_detalle) else 0
+                    if racha_portal >= PORTAL_CAIDO_RACHA:
+                        # El portal no responde para nadie: no es culpa de este trámite.
+                        logger.event(
+                            "PORTAL_SIN_RESPUESTA_NO_CUENTA",
+                            index=index,
+                            dig_tramite=tramite,
+                            dig_id_tramite=dig_id_tramite,
+                            racha=racha_portal,
+                            error_categoria=error_en_pdf_detalle.get("categoria", ""),
+                            pausa_segundos=PORTAL_CAIDO_PAUSA,
+                        )
+                        last_processed_status = "PORTAL_SIN_RESPUESTA"
+                        if PORTAL_CAIDO_PAUSA and not _dormir_vigilando_parada(
+                            PORTAL_CAIDO_PAUSA, motivo="caída del portal (no responde a ninguna consulta)"
+                        ):
+                            break
+                    else:
+                        _marcar_tramite_x_en_oracle(
+                            username=username,
+                            password=password,
+                            tramite=tramite,
+                            motivo=err_msg,
+                            logger=logger,
+                            dig_id_tramite=dig_id_tramite,
+                        )
 
                     writer.writerow(
                         {

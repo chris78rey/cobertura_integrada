@@ -40,3 +40,17 @@ class DependienteNoBloquea(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CaidaDelPortal(unittest.TestCase):
+    def test_fallas_que_son_del_portal(self):
+        for cat in ("TIMEOUT", "RED_PORTAL", "PORTAL_503", "PORTAL_LIMITO_CONSULTA", "SERVICIO_NO_DISPONIBLE"):
+            self.assertTrue(cp._es_falla_de_portal({"categoria": cat}), cat)
+
+    def test_fallas_que_no_son_del_portal(self):
+        for cat in ("NOMBRE_NO_COINCIDE", "CEDULA_INVALIDA", "PERMISOS", "PDF_NO_CREADO", "ERROR_DESCONOCIDO", ""):
+            self.assertFalse(cp._es_falla_de_portal({"categoria": cat}), cat)
+
+    def test_valores_por_defecto(self):
+        self.assertEqual(cp.PORTAL_CAIDO_RACHA, 5)
+        self.assertEqual(cp.PORTAL_CAIDO_PAUSA, 300)
