@@ -1,0 +1,14 @@
+# Servicio de usuario: ~/.config/systemd/user/cobertura-consulta-publica.service
+[Unit]
+Description=Consulta de coberturas por rango (sin login, solo lectura)
+
+[Service]
+WorkingDirectory=/data_nuevo/cobertura_integrada
+ExecStart=/data_nuevo/cobertura_integrada/.venv/bin/python scripts/consulta_publica.py
+Environment=CONSULTA_HOST=172.16.60.41 CONSULTA_PUERTO=8502 PYTHONUNBUFFERED=1
+Restart=always
+RestartSec=10
+TimeoutStopSec=5
+
+[Install]
+WantedBy=default.target
