@@ -47,9 +47,19 @@ class ConsultaPublica(unittest.TestCase):
         self.assertIn("ya generados (1)", texto)
         self.assertIn("<tr><td>104<td>01/12/2026<td>27/12/2026</tr>", texto)
 
+    def test_por_fecha(self):
+        codigo, texto = cp.pagina(self.foto, "", "", AHORA, False, "2026-12-01")
+        self.assertEqual(codigo, 200)
+        self.assertIn("Atenciones del 01/12/2026", texto)
+        self.assertIn("Faltan 2 de 5", texto)
+        for mala in ("2026-13-40", '"><script>'):
+            codigo, texto = cp.pagina(self.foto, "", "", AHORA, False, mala)
+            self.assertEqual(codigo, 400)
+            self.assertNotIn("<script>", texto)
+
     def test_sin_datos(self):
         self.assertEqual(cp.pagina(None, "", "", AHORA, False)[0], 503)
-        self.assertIn("No hay trámites de ese rango", cp.pagina(self.foto, "900", "", AHORA, False)[1])
+        self.assertIn("no hay trámites en las planillas", cp.pagina(self.foto, "900", "", AHORA, False)[1])
 
 
 if __name__ == "__main__":

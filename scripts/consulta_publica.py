@@ -163,11 +163,22 @@ def dia_iso(texto: str) -> str:
     return "—" if texto in ("", "1900-01-01") else dia(datetime.strptime(texto, "%Y-%m-%d"))
 
 
-def resultado(foto: dict, a: int, b: int, ahora: datetime, detenido: bool) -> str:
-    filas = [(t, *foto["tramites"][t]) for t in range(a, b + 1) if t in foto["tramites"]]
+def filas_por_rango(foto: dict, a: int, b: int) -> list[tuple]:
+    return [(t, *foto["tramites"][t]) for t in range(a, b + 1) if t in foto["tramites"]]
+
+
+def filas_por_fecha(foto: dict, fecha: str) -> list[tuple]:
+    try:
+        iso = datetime.strptime(fecha.strip(), "%Y-%m-%d").strftime("%Y-%m-%d")
+    except ValueError:
+        raise ValueError("La fecha no es válida.") from None
+    return sorted((t, *v) for t, v in foto["tramites"].items() if v[1] == iso)
+
+
+def resultado(foto: dict, filas: list[tuple], titulo: str, detenido: bool) -> str:
     if not filas:
-        return ('<div class="w">No hay trámites de ese rango en el mes actual ni en el anterior. '
-                "Revise los números.</div>")
+        return (f'<div class="w">{titulo}: no hay trámites en las planillas del mes actual ni del anterior. '
+                "Revise lo que escribió.</div>")
     cuenta = {k: sum(1 for f in filas if f[1] == k) for k in NOMBRES}
     pendientes = [f for f in filas if f[1] == "PENDIENTE"]
     ritmo, base = foto["ritmo"], foto["momento"]
@@ -179,15 +190,15 @@ def resultado(foto: dict, a: int, b: int, ahora: datetime, detenido: bool) -> st
     if pendientes:
         ultima = fecha_estimada(max(f[3] for f in pendientes), ritmo, base)
         cuando = f"No antes del {dia(ultima)}" if ultima else "Sin fecha estimada por ahora"
-        p.append(f"<p>Rango completo, fecha estimada:</p><p><strong>{cuando}</strong></p>"
+        p.append(f"<p>{titulo}, fecha estimada para completar:</p><p><strong>{cuando}</strong></p>"
                  f"<p>Faltan {len(pendientes):,} de {len(filas):,} trámites. Están entre el "
                  f"{pendientes[0][0]} y el {pendientes[-1][0]}.</p>"
                  '<p class="s">Puede tardar más: se atienden primero las fechas de atención más '
                  "recientes, y los trámites nuevos pasan adelante.</p>")
     elif cuenta["GENERADA"] == len(filas):
-        p.append(f"<p><strong>Las {len(filas):,} coberturas ya están generadas.</strong></p>")
+        p.append(f"<p><strong>Las {len(filas):,} coberturas ya están generadas.</strong></p><p>{titulo}</p>")
     else:
-        p.append("<p><strong>No hay trámites en cola en este rango.</strong></p>")
+        p.append("<p><strong>No hay trámites en cola en esta consulta.</strong></p>")
     p.append("</div><h2>Resumen</h2><div class=x><table><tr><th>Estado<th>Trámites</tr>")
     p += [f"<tr><td>{NOMBRES[k]}<td>{n:,}</tr>" for k, n in cuenta.items() if n]
     p.append("</table></div>")
@@ -210,7 +221,8 @@ def resultado(foto: dict, a: int, b: int, ahora: datetime, detenido: bool) -> st
     return "".join(p)
 
 
-def pagina(foto: dict | None, desde: str, hasta: str, ahora: datetime, detenido: bool) -> tuple[int, str]:
+def pagina(foto: dict | None, desde: str, hasta: str, ahora: datetime, detenido: bool,
+           fecha: str = "") -> tuple[int, str]:
     codigo, cuerpo, pie = 200, "", ""
     if foto is None:
         codigo, cuerpo = 503, '<div class="w">Cargando datos. Intente de nuevo en un minuto.</div>'
@@ -220,21 +232,28 @@ def pagina(foto: dict | None, desde: str, hasta: str, ahora: datetime, detenido:
                f'En cola: {foto["cola"]:,}. Ritmo de los últimos 7 días: {foto["ritmo"]:,.0f} por día.</p>')
         if edad > DATO_VIEJO:
             cuerpo = '<div class="w">No se han podido actualizar los datos. Lo que ve puede estar desactualizado.</div>'
-        if desde.strip() or hasta.strip():
+        if fecha.strip() or desde.strip() or hasta.strip():
             try:
-                a, b = validar_rango(desde or hasta, hasta)
-                cuerpo += resultado(foto, a, b, ahora, detenido)
+                if fecha.strip():
+                    filas = filas_por_fecha(foto, fecha)
+                    titulo = f"Atenciones del {dia_iso(fecha.strip())}"
+                else:
+                    a, b = validar_rango(desde or hasta, hasta)
+                    filas, titulo = filas_por_rango(foto, a, b), f"Trámites {a} a {b}"
+                cuerpo += resultado(foto, filas, titulo, detenido)
             except ValueError as exc:
                 codigo = 400
                 cuerpo += f'<div class="w">{html.escape(str(exc))}</div>'
-    d, h = html.escape(desde[:20], quote=True), html.escape(hasta[:20], quote=True)
+    d, h, f = (html.escape(v[:20], quote=True) for v in (desde, hasta, fecha))
     return codigo, (
         '<!DOCTYPE html><html lang="es"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width,initial-scale=1"><title>Consulta de coberturas</title>'
         f"<style>{CSS}</style></head><body><main><h1>Consulta de coberturas</h1>"
-        '<p class="s">Vea si las coberturas de un rango de trámites ya están generadas y cuándo se estiman las que faltan.</p>'
+        '<p class="s">Vea si las coberturas de un rango de trámites o de una fecha ya están generadas y cuándo se estiman las que faltan.</p>'
         f'<form method="get" action="/"><label>Trámite desde<input name="desde" inputmode="numeric" required value="{d}"></label>'
-        f'<label>Trámite hasta<input name="hasta" inputmode="numeric" value="{h}"></label><button>Consultar</button></form>'
+        f'<label>Trámite hasta<input name="hasta" inputmode="numeric" value="{h}"></label><button>Buscar por trámite</button></form>'
+        f'<form method="get" action="/"><label>Fecha de atención<input type="date" name="fecha" required value="{f}"></label>'
+        '<button>Buscar por fecha</button></form>'
         f"{cuerpo}{pie}</main></body></html>")
 
 
@@ -250,7 +269,7 @@ class Manejador(BaseHTTPRequestHandler):
             return
         q = parse_qs(url.query)
         codigo, texto = pagina(FOTO, q.get("desde", [""])[0], q.get("hasta", [""])[0],
-                               datetime.now(), worker_detenido())
+                               datetime.now(), worker_detenido(), q.get("fecha", [""])[0])
         datos = texto.encode()
         self.send_response(codigo)
         self.send_header("Content-Type", "text/html; charset=utf-8")
